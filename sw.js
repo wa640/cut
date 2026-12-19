@@ -1,9 +1,9 @@
 /* Static app only. Model weights are managed by the inference worker's
    dedicated cache. Nothing read from the file picker enters the network. */
-const VERSION='silencecut-ipad-pilot-4-release';
+const VERSION='silencecut-ipad-pilot-4-release-b';
 const root=new URL('./',self.location);
 const asset=(p)=>new URL(p,root).href;
-self.addEventListener('install',e=>e.waitUntil((async()=>{
+self.addEventListener('install',e=>e.waitUntil((async()=>{ self.skipWaiting();
  const res=await fetch(asset('assets.json'),{cache:'no-store'});
  if(!res.ok)throw Error('asset list');
  const files=await res.json();
