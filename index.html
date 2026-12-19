@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#222047"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="動画の間カット">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' https://huggingface.co https://*.huggingface.co https://*.hf.co https://hf.co; form-action 'none'; base-uri 'none'; object-src 'none'">
+<link rel="manifest" href="./manifest.webmanifest"><link rel="apple-touch-icon" href="./icons/app180.png">
+<link rel="stylesheet" href="./app.css"><script type="module" src="./app.mjs"></script>
+<title>動画の間カット｜iPad単体</title></head>
+<body><main>
+<header class="top"><p class="tag">iPad単体・MOV再構成の検証版</p><h1>動画の間カット</h1>
+<p>映像・音声・文字は端末内で処理します。Macとの接続は不要です。</p><p id="cap" role="status">Safariの機能を確認中…</p></header>
+<section aria-labelledby="filehead"><h2 id="filehead">1. 動画を選ぶ</h2>
+<label class="pick button">写真またはファイルからMOVを選ぶ<input id="file" type="file" accept="video/*,.mov,.mp4"></label>
+<p class="small">写真から直接選ぶと、Safariに渡る前に形式が変わることがあります。元の色を守るには「写真」の共有で「現在の形式」を選び、このiPad内の「ファイル」に保存してから選んでください。再開するときは同じ元動画を選びます。</p>
+<p id="current" role="status"></p><video id="preview" controls playsinline preload="metadata" hidden></video>
+</section>
+<section aria-labelledby="texthead"><h2 id="texthead">2. 文字起こしと候補</h2>
+<div class="row"><label>文字起こしモデル<select id="modelType"><option value="small">Whisper Small（約302MB）</option><option value="kotoba">日本語重視（約538MB・対応GPUを確認）</option></select></label><button id="model">初回：無料モデルを準備する</button><button id="transcribe" disabled>保存した所から文字起こし</button><button id="cancel" disabled>中止</button></div>
+<p class="small">モデルとプログラムだけをダウンロードします。Safariを切り替えたり閉じたりすると処理は止まりますが、保存済みの区間から再開できます。</p>
+<p id="job" role="status" aria-live="polite"></p><progress id="progress" max="1" value="0" hidden></progress>
+<div class="row"><button id="find" disabled>言い直し候補を探す</button><button id="full">削った後の全文を読む</button></div>
+<div id="fullText" class="full" hidden></div><div id="suggestions"></div><div id="lines"></div>
+</section>
+<section aria-labelledby="cutshead"><h2 id="cutshead">3. 削る範囲を確認</h2>
+<p>候補は自動では削りません。時刻を指定して手動でも追加できます。</p>
+<div class="row"><label>開始（秒）<input id="from" type="number" step="0.001" min="0" inputmode="decimal"></label><label>終了（秒）<input id="to" type="number" step="0.001" min="0" inputmode="decimal"></label><button id="cut" disabled>範囲を追加</button><button id="undo" disabled>元に戻す</button></div>
+<div id="cuts"></div></section>
+<section aria-labelledby="savehead"><h2 id="savehead">4. 書き出す</h2>
+<p class="warn">映像は再圧縮しません。つなぎの再生に必要な前置きのコマは残ります。カット後のコマまで必要な位置では、自動でずらさず書き出しを止めます。非表示の前置きが残るため、隠したい内容の削除には使わないでください。前置きのある書き出しは、再生ソフトによってつなぎ目で乱れる場合があります。</p>
+<div class="row"><button id="export" disabled>映像を再圧縮せず書き出す</button><button id="share" disabled>共有シートを開く</button><a id="download" class="button" hidden>「ファイル」に保存</a></div>
+<p class="small">検証用のMOVができたら「共有シートを開く」→「ビデオを保存」。この項目がない、またはサイズで渡せない場合は「ファイル」に保存してください。実機の「写真」でカット・Dolby Vision・音ずれを確認してから使ってください。</p>
+</section>
+<section aria-labelledby="offlinehead"><h2 id="offlinehead">出先で使う前に</h2>
+<p id="offline">オフラインの準備を確認中…</p>
+<p class="small">Safariの共有メニューで「ホーム画面に追加」。モデルの準備まで終えたら、機内モードでこの画面と文字起こしが開くか試してください。Safariのデータ消去や空き容量不足で保存が消えることがあります。</p>
+</section>
+</main></body></html>

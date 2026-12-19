@@ -1,0 +1,524 @@
+/** Offline dependency-aware video sample-copy QuickTime remux. */
+const MAX_MOOV=48*1024*1024, MAX_FRAMES=2_000_000, MAX_TOP=10_000;
+const view=b=>new DataView(b.buffer,b.byteOffset,b.byteLength);
+const str=(b,o)=>String.fromCharCode(...b.subarray(o,o+4));
+const fail=s=>{throw new Error(s)};
+const limits=(n,k,what)=>{if (!(Number.isSafeInteger(n)&&n>=k))fail('壊れているか未対応のMOVです：'+what);return n};
+const number=b=>{const n=Number(b);if(!Number.isSafeInteger(n))fail('このファイルの時刻や位置が大きすぎます。');return n};
+const done=(signal)=>{if(signal?.aborted)throw signal.reason ?? new DOMException('作業を中止しました','AbortError')};
+async function load(file,start,end){
+  if(start<0||end>file.size||start>end)fail('MOVの範囲が正しくありません。');
+  const v=new Uint8Array(await file.slice(start,end).arrayBuffer());
+  if(v.length!==end-start)fail('ファイルを途中までしか読み込めませんでした。');
+  return v;
+}
+function head(b,p,end,open=true){
+  limits(end-p,8,'箱の見出し');const d=view(b);
+  let size=d.getUint32(p),h=8;const type=str(b,p+4);
+  if(size===1){limits(end-p,16,'長い箱の見出し');size=number(d.getBigUint64(p+8));h=16;}
+  else if(size===0){if(!open)fail('サイズを持たない箱は処理できません。');size=end-p;}
+  if(type==='uuid'){h+=16;}
+  if(size<h||size>end-p)fail('MOVの箱の大きさが正しくありません：'+type);
+  return {p,q:p+h,e:p+size,h,size,type};
+}
+function boxes(b,p,e){
+  const r=[];
+  while(p<e){
+    if(r.length>=200_000)fail('MOVの箱が多すぎます。');
+    const x=head(b,p,e,false);r.push(x);p=x.e;
+  }
+  return r;
+}
+function one(list,type,required=true){
+  const r=list.filter(v=>v.type===type);
+  if(r.length>1||(required&&!r.length))fail('必要なMOV情報が見つからないか、重複しています：'+type);
+  return r[0];
+}
+const from=(b,x)=>b.subarray(x.p,x.e);
+const body=(b,x)=>b.subarray(x.q,x.e);
+function join(xs){
+  const total=xs.reduce((n,x)=>n+x.length,0);
+  if(total>MAX_MOOV)fail('編集リストが大きすぎます。');
+  const v=new Uint8Array(total);let at=0;for(const x of xs){v.set(x,at);at+=x.length;}return v;
+}
+function box(type,contents){
+  const h=new Uint8Array(8);view(h).setUint32(0,8+contents.length);
+  for(let i=0;i<4;i++)h[4+i]=type.charCodeAt(i);
+  return join([h,contents]);
+}
+async function tops(file,signal){
+  const result=[];
+  for(let p=0;p<file.size;){
+    done(signal);if(result.length>=MAX_TOP)fail('MOVの箱が多すぎます。');
+    const h=await load(file,p,Math.min(file.size,p+32));
+    limits(h.length,8,'最上位の箱');
+    const d=view(h);let size=d.getUint32(0),width=8;
+    const type=str(h,4),open=size===0;
+    if(size===1){limits(h.length,16,'長い箱');size=number(d.getBigUint64(8));width=16;}
+    if(type==='uuid')width+=16;
+    if(open)size=file.size-p;
+    if(size<width||size>file.size-p)fail('MOVの箱の大きさが正しくありません。');
+    result.push({type,p,e:p+size,size,h:width,open});p+=size;
+  }
+  return result;
+}
+/** Read only the timescale/duration. Track matrix and codec metadata remain raw. */
+function clock(b,x){
+  const data=body(b,x),d=view(data),v=data[0];
+  if(v!==0&&v!==1)fail('未対応の時刻情報です。');
+  const p=(v?20:12)+(x.type==='tkhd'?4:0);
+  limits(data.length,p+(x.type==='tkhd'?0:4)+(v?8:4),x.type);
+  const durationO=p+4;
+  limits(data.length,durationO+(v?8:4),x.type);
+  const scale=x.type==='tkhd'?undefined:d.getUint32(p);
+  if(scale!==undefined&&!scale)fail('MOVの時間単位が正しくありません。');
+  const duration=v?number(d.getBigUint64(durationO)):d.getUint32(durationO);
+  return {scale,duration,durationO,v};
+}
+function durationBox(b,x,duration){
+  const c=clock(b,x),d=body(b,x).slice(),v=view(d);
+  if(c.v)v.setBigUint64(c.durationO,BigInt(duration));
+  else if(duration<=0xffffffff)v.setUint32(c.durationO,duration);
+  else fail('書き出しの長さがMOVの範囲を超えています。');
+  return box(x.type,d);
+}
+function origEdits(b,edts,defaultDuration){
+  if(!edts)return [{duration:defaultDuration,media:0}];
+  const el=one(boxes(b,edts.q,edts.e),'elst');
+  const data=body(b,el),d=view(data),v=data[0];
+  limits(data.length,8,'編集リスト');if(v!==0&&v!==1)fail('未対応の編集リストです。');
+  const n=d.getUint32(4),width=v?20:12,els=[];
+  if(!n||n>50_000||data.length!==8+n*width)fail('編集リストが正しくありません。');
+  for(let i=0,p=8;i<n;i++,p+=width){
+    const duration=v?number(d.getBigUint64(p)):d.getUint32(p);
+    const media=v?number(d.getBigInt64(p+8)):d.getInt32(p+4);
+    const rate=d.getInt32(p+(v?16:8));
+    if(rate!==0x10000||media< -1)fail('速度を変更したMOVには対応していません。');
+    if(duration)els.push({duration,media});
+  }
+  return els;
+}
+function rescale(t,from,to){
+  const f=BigInt(from),n=BigInt(t)*BigInt(to);
+  return number(n>=0?(n+f/2n)/f:-((-n+f/2n)/f));
+}
+function scanTrack(b,x,movie){
+  const children=boxes(b,x.q,x.e),tk=one(children,'tkhd'),mdia=one(children,'mdia'),ed=one(children,'edts',false);
+  const md=boxes(b,mdia.q,mdia.e),h=one(md,'hdlr'),m=one(md,'mdhd'),minf=one(md,'minf');
+  limits(h.e-h.q,12,'トラック種類');
+  const handler=str(b,h.q+8);
+  if(!['vide','soun','meta','tmcd'].includes(handler))fail('未対応のトラックを含みます：'+handler);
+  const tc=clock(b,tk),mc=clock(b,m);
+  const edits=origEdits(b,ed,tc.duration||movie.duration);
+  const mi=boxes(b,minf.q,minf.e),di=one(mi,'dinf'),dr=one(boxes(b,di.q,di.e),'dref');
+  const refs=boxes(b,dr.q+8,dr.e);
+  if(!refs.length||refs.some(z=>z.e-z.q<4||!(view(b).getUint32(z.q)&1)))fail('外部メディアを参照するMOVには対応していません。');
+  const sb=one(mi,'stbl'),tables=boxes(b,sb.q,sb.e),sd=one(tables,'stsd');
+  const entries=boxes(b,sd.q+8,sd.e);
+  if(!entries.length||entries.some(y=>['encv','enca','drms','drmi'].includes(y.type)))fail('暗号化または未対応のトラックです。');
+  return {x,children,tk,ed,edits,handler,mc,tables,codecs:entries.map(x=>x.type)};
+}
+function table(b,x,what){
+  const content=body(b,x),d=view(content);limits(content.length,8,what);
+  const n=d.getUint32(4);if(!n||content.length!==8+n*8)fail('フレーム情報が正しくありません。');
+  return {n,d,v:content[0]};
+}
+function videoFrames(b,t,movie){
+  const base=table(b,one(t.tables,'stts'),'表示時刻');
+  const cx=one(t.tables,'ctts',false),ct=cx&&table(b,cx,'表示順');
+  const stsz=one(t.tables,'stsz',false);
+  if(!stsz)fail('圧縮サンプルサイズ表には対応していません。');
+  const size=body(b,stsz);limits(size.length,12,'フレーム数');
+  const frameCount=view(size).getUint32(8);
+  if(!frameCount||frameCount>MAX_FRAMES)fail('フレーム数が未対応の範囲です。');
+  const duration=movie.duration;
+  const stss=one(t.tables,'stss',false);
+  let syncTable=null;
+  if(stss){
+    const {d,n}=singleBoxTable(b,stss,4);syncTable=new Set();let prev=0;
+    for(let i=0;i<n;i++){
+      const n=d.getUint32(8+4*i);
+      if(n<=prev||n>frameCount)fail('キーフレーム表が正しくありません。');
+      syncTable.add(n);prev=n;
+    }
+  }
+  const sync=new Set();
+  const spans=[];let elapsed=0;
+  for(const x of t.edits){
+    if(x.media>=0)spans.push({start:elapsed,end:elapsed+x.duration,media:x.media,mediaEnd:x.media+rescale(x.duration,movie.scale,t.mc.scale)});
+    elapsed+=x.duration;
+  }
+  if(!spans.length||spans.length>1000)fail('映像の編集リストが未対応です。');
+  const timestamps=new Float64Array(frameCount+2);let len=0,ci=0,offset=0,remain=0,df=0,count=0;
+  for(let j=0;j<base.n;j++){
+    const k=base.d.getUint32(8+j*8),delta=base.d.getUint32(12+j*8);
+    if(!delta||count+k>frameCount)fail('フレームの長さが正しくありません。');
+    for(let i=0;i<k;i++){
+      if(ct&&remain===0){
+        if(ci===ct.n)fail('フレームの表示順が正しくありません。');
+        remain=ct.d.getUint32(8+ci*8);
+        // Legacy QuickTime HEVC can mark ctts v0 but store signed deltas.
+        offset=ct.d.getInt32(12+ci*8);ci++;
+        if(!remain)fail('空のフレーム情報です。');
+      }
+      const pts=df+offset;df+=delta;count++;if(ct)remain--;
+      for(const s of spans)
+        if(pts>=s.media&&pts<s.mediaEnd){
+          const x=s.start+rescale(pts-s.media,t.mc.scale,movie.scale);
+          if(x>=0&&x<=duration){
+            if(len>=timestamps.length-1)fail('繰り返しの編集リスト付き映像は未対応です。');
+            timestamps[len++]=x;if(!syncTable||syncTable.has(count))sync.add(x);
+          }
+        }
+    }
+  }
+  if(count!==frameCount||ct&&(ci!==ct.n||remain!==0)||!len)fail('入力のフレーム表が一致しません。');
+  timestamps[len++]=0;timestamps[len++]=duration;
+  const ordered=timestamps.subarray(0,len).sort();let out=1;
+  for(let i=1;i<len;i++)if(ordered[i]!==ordered[out-1])ordered[out++]=ordered[i];
+  return {frames:ordered.subarray(0,out),frameCount,syncFrames:[...sync].sort((a,b)=>a-b)};
+}
+async function inspect(file,signal){
+  if(!file||!Number.isSafeInteger(file.size)||file.size<32)fail('MOVかMP4を選んでください。');
+  const top=await tops(file,signal),moov=one(top,'moov'),ftyp=one(top,'ftyp');
+  if(!top.some(x=>x.type==='mdat')||top.some(x=>['moof','mfra','sidx','styp'].includes(x.type)))fail('分割されたMOVには対応していません。');
+  if(moov.size>MAX_MOOV)fail('MOVの管理情報が大きすぎます。');
+  const b=await load(file,moov.p,moov.e);
+  // Size-zero moov is not safe to freeze and append.
+  if(moov.open)fail('サイズを持たないMOV管理情報には対応していません。');
+  const atoms=boxes(b,moov.h,b.length);
+  if(atoms.some(x=>x.type==='mvex'||x.type==='cmov'))fail('分割または圧縮されたMOVには対応していません。');
+  const mvhd=one(atoms,'mvhd'),movie=clock(b,mvhd);
+  if(!movie.duration)fail('長さのない動画です。');
+  const tracks=atoms.filter(x=>x.type==='trak').map(x=>scanTrack(b,x,movie));
+  const vids=tracks.filter(t=>t.handler==='vide');if(vids.length!==1)fail('映像トラックが1本の動画を選んでください。');
+  if(tracks.filter(t=>t.handler==='soun').length>1)fail('音声トラックが複数ある動画には対応していません。');
+  const {frames,frameCount,syncFrames}=videoFrames(b,vids[0],movie);
+  const brand=str(await load(file,ftyp.p+ftyp.h,ftyp.p+ftyp.h+4),0);
+  return {top,moov,b,atoms,mvhd,movie,tracks,frames,frameCount,syncFrames,brand};
+}
+function snap(frames,value){
+  let lo=0,hi=frames.length-1;
+  while(lo<hi){const m=(lo+hi)>>1;if(frames[m]<value)lo=m+1;else hi=m;}
+  if(lo&&Math.abs(frames[lo-1]-value)<=Math.abs(frames[lo]-value))lo--;
+  return frames[lo];
+}
+function normalized(keep,x,editMode){
+  if(!Array.isArray(keep)||!keep.length||keep.length>20_000)fail('残す範囲がありません。');
+  if(editMode!=='exact'&&editMode!=='sync')fail('未対応の編集モードです。');
+  const result=[];
+  const sync=x.syncFrames;
+  if(editMode==='sync'&&!sync.length)fail('キーフレーム表がありません。');
+  const ends=editMode==='sync'&&sync.at(-1)!==x.movie.duration?[...sync,x.movie.duration]:sync;
+  for(const r of keep){
+    if(!Array.isArray(r)||r.length!==2||!r.every(Number.isFinite)||r[0]<-0.000001||r[1]<=r[0]||
+      r[1]>x.movie.duration/x.movie.scale+.001)fail('残す範囲が正しくありません。');
+    const p=snap(editMode==='sync'?sync:x.frames,r[0]*x.movie.scale),
+      e=snap(editMode==='sync'?ends:x.frames,r[1]*x.movie.scale);
+    if(p>=e)fail('残す範囲が1コマより短すぎます。');
+    const before=result[result.length-1];
+    if(before&&before[1]>p)fail('残す範囲が重複しています。');
+    if(before&&before[1]===p)before[1]=e;
+    else result.push([p,e]);
+  }
+  return result;
+}
+function makeEdts(edits,previous){
+  const large=edits.some(e=>e.duration>0xffffffff||e.media>0x7fffffff);
+  const width=large?20:12;
+  const d=new Uint8Array(8+edits.length*width),v=view(d);d[0]=large?1:0;v.setUint32(4,edits.length);
+  for(let i=0,p=8;i<edits.length;i++,p+=width){
+    const e=edits[i];
+    if(large){v.setBigUint64(p,BigInt(e.duration));v.setBigInt64(p+8,BigInt(e.media));v.setUint32(p+16,0x10000);}
+    else {v.setUint32(p,e.duration);v.setInt32(p+4,e.media);v.setUint32(p+8,0x10000);}
+  }
+  const elst=box('elst',d);
+  return box('edts',join([elst,...previous]));
+}
+function singleBoxTable(b,x,width){
+  const data=body(b,x),d=view(data);limits(data.length,8,x.type);
+  const n=d.getUint32(4);
+  if(!n||data.length!==8+width*n)fail('表のサイズが正しくありません：'+x.type);
+  return {d,n};
+}
+function exactOne(t) {
+  if(t.codecs.length!==1)fail('複数の映像形式を含むトラックには対応していません。');
+}
+function packetsFor(x,t){
+  const {b}=x,ts=t.tables;
+  const sz=view(body(b,one(ts,'stsz'))),count=sz.getUint32(8),fixed=sz.getUint32(4);
+  if(!count||count>MAX_FRAMES||(!fixed&&sz.byteLength!==12+count*4))fail('映像サンプルサイズ表が不正です。');
+  const c64=one(ts,'co64',false), chunks=singleBoxTable(b,c64??one(ts,'stco'),c64?8:4);
+  const sc=singleBoxTable(b,one(ts,'stsc'),12),st=table(b,one(ts,'stts'),'復号時刻');
+  const ctbox=one(ts,'ctts',false),ct=ctbox?table(b,ctbox,'表示時刻'):null;
+  const tim=[],comp=[];
+  for(const [src,out,sg] of [[st,tim,false],[ct,comp,true]]){
+    if(!src)continue;
+    for(let j=0;j<src.n;j++){
+      const k=src.d.getUint32(8+8*j),v=sg?src.d.getInt32(12+8*j):src.d.getUint32(12+8*j);
+      if(!k||(!sg&&!v)||out.length+k>count)fail('映像の時刻表が不正です。');
+      for(let i=0;i<k;i++)out.push(v);
+    }
+    if(out.length!==count)fail('映像の時刻表が不正です。');
+  }
+  const sy=one(ts,'stss',false),sync=new Set();
+  if(sy){const {d,n}=singleBoxTable(b,sy,4); for(let i=0;i<n;i++)sync.add(d.getUint32(8+i*4)-1);}
+  const sdtp=one(ts,'sdtp',false), dep=sdtp?body(b,sdtp):null;
+  if(dep&&dep.length!==4+count)fail('映像の依存情報が不正です。');
+  if(sc.d.getUint32(8)!==1)fail('映像のチャンク表が不正です。');
+  const packets=[],mdat=x.top.filter(z=>z.type==='mdat');
+  let j=0,dts=0;
+  for(let k=1;k<=chunks.n;k++){
+    while(j+1<sc.n&&sc.d.getUint32(8+(j+1)*12)<=k)j++;
+    const q=8+j*12,n=sc.d.getUint32(q+4);
+    if(!n||sc.d.getUint32(q+8)!==1||packets.length+n>count)fail('映像のチャンク表が不正です。');
+    let offset=c64?number(chunks.d.getBigUint64(8+(k-1)*8)):chunks.d.getUint32(8+(k-1)*4);
+    const span=mdat.find(z=>offset>=z.p+z.h&&offset<z.e);
+    if(!span)fail('映像サンプルが動画の外にあります。');
+    for(let a=0;a<n;a++){
+      const i=packets.length,size=fixed||sz.getUint32(12+4*i),duration=tim[i];
+      if(!size||offset+size>span.e)fail('映像サンプルが動画の外にあります。');
+      packets.push({i,offset,size,duration,dts,pts:dts+(comp[i]??0),sync:!sy||sync.has(i),dep:dep?.[4+i]??0});
+      offset+=size;dts+=duration;
+    }
+  }
+  if(packets.length!==count||j!==sc.n-1)fail('映像のサンプル数が一致しません。');
+  return packets;
+}
+function nalSpec(x,t){
+  const {b}=x,sd=one(t.tables,'stsd'),e=one(boxes(b,sd.q+8,sd.e),t.codecs[0]);
+  const c=t.codecs[0],h=['hev1','hvc1','dvh1','dvhe'].includes(c);
+  if(!h&&!['avc1','avc3'].includes(c))fail('HEVC / H.264 の映像を選んでください。');
+  let cfg; for(let p=e.q+78;p+8<=e.e;){const z=head(b,p,e.e); if(z.type===(h?'hvcC':'avcC')){cfg=z;break;}p=z.e;} if(!cfg)fail('映像形式が不明です。');
+  if(cfg.e-cfg.q<(h?23:7))fail('映像の設定データが不正です。');
+  return {hevc:h,n:1+(b[cfg.q+(h?21:4)]&3)};
+}
+async function nalType(file,p,spec){
+  const {n,hevc}=spec;
+  let ix=0;
+  while(ix+n+(hevc?2:1)<=p.size){
+    const b=await load(file,p.offset+ix,p.offset+ix+n+(hevc?2:1));
+    let size=0;for(let i=0;i<n;i++)size=size*256+b[i];
+    if(size<(hevc?2:1)||ix+n+size>p.size)fail('映像のフレームが正しくありません。');
+    const type=hevc?(b[n]>>1)&63:b[n]&31;
+    if(hevc?type<=31:type>=1&&type<=5)return type;
+    ix+=size+n;
+  }
+  fail('映像フレームの種類を確認できません。');
+}
+function lower(sorted,v){
+  let a=0,b=sorted.length;
+  while(a<b){const m=(a+b)>>1;if(sorted[m].pts<v)a=m+1;else b=m;}
+  return a;
+}
+async function plan(file,keepSeconds,signal){
+  const x=await inspect(file,signal),t=x.tracks.find(z=>z.handler==='vide');
+  exactOne(t);
+  if(t.edits.length!==1||t.edits[0].media<0)fail('元動画に複数の編集や空白がある場合は書き出せません。');
+  const rs=normalized(keepSeconds,x,'exact'),packets=packetsFor(x,t),pts=[...packets].sort((a,b)=>a.pts-b.pts),spec=nalSpec(x,t);
+  const specType=new Map(),type=async i=>{
+    if(!specType.has(i)){done(signal);specType.set(i,await nalType(file,packets[i],spec));}
+    return specType.get(i);
+  };
+  const sync=packets.filter(p=>p.sync);
+  // Keep pts of frame boundaries exact in media ticks, even when source movie's clock is coarser.
+  const frameEdge=(m,isEnd)=>{
+    const guess=t.edits[0].media+rescale(m,x.movie.scale,t.mc.scale);
+    if(m===x.movie.duration&&isEnd)return guess;
+    const i=lower(pts,guess);
+    const opts=[pts[i],pts[i-1]].filter(p=>p&&p.pts>=t.edits[0].media);
+    opts.sort((a,b)=>Math.abs(a.pts-guess)-Math.abs(b.pts-guess));
+    return opts[0]?.pts??guess;
+  };
+  const segments=[];
+  for(const [m0,m1] of rs){
+    const p0=frameEdge(m0,false),p1=frameEdge(m1,true);
+    const first=lower(pts,p0),end=lower(pts,p1);
+    if(end<=first)fail('残す範囲に映像がありません。');
+    let firstDecode=Infinity,lastDecode=-1;
+    for(let i=first;i<end;i++){firstDecode=Math.min(firstDecode,pts[i].i);lastDecode=Math.max(lastDecode,pts[i].i);}
+    let a=0,b=sync.length;
+    while(a<b){const i=(a+b)>>1;if(sync[i].i<=firstDecode)a=i+1;else b=i;}
+    let cut=null;
+    for(let sk=a-1;sk>=0;sk--){
+      const key=sync[sk], nt=await type(key.i);
+      if(spec.hevc?nt<16||nt>21:nt!==5)continue;
+      const drop=new Set();
+      // At a CRA/BLA random-access point, RASL frames may refer to discarded
+      // pictures from before the access point. Exclude them, unless visible:
+      // in that case resume from the preceding independently decodable point.
+      if(spec.hevc&&[16,17,18,21].includes(nt)){
+        for(let i=key.i+1;i<=lastDecode&&i<(sync[sk+1]?.i??Infinity);i++){
+          if(packets[i].pts>=key.pts)continue;
+          const n=await type(i);
+          if(n===8||n===9)drop.add(i);
+        }
+        if([...drop].some(i=>packets[i].pts>=p0&&packets[i].pts<p1))continue;
+      }
+      cut={key,drop};break;
+    }
+    if(!cut)fail('この切れ目で必要な映像を安全に取り出せません。');
+    const refs=[];
+    for(let i=cut.key.i;i<=lastDecode;i++)if(!cut.drop.has(i))refs.push(packets[i]);
+    const hasPost=refs.some(f=>f.pts>=p1);
+    let earlierEnd=null,laterEnd=null;
+    if(hasPost){
+      // A neighboring endpoint is safe if all decode-order samples needed
+      // before the endpoint also display before it. Never adjust automatically.
+      const ahead=Math.min(32,pts.length-end);
+      let maxDecode=-1,scan=cut.key.i,maxDependencyPTS=-Infinity;
+      for(let k=first;k<end+ahead;k++){
+        maxDecode=Math.max(maxDecode,pts[k].i);
+        while(scan<=maxDecode){
+          if(!cut.drop.has(scan))maxDependencyPTS=Math.max(maxDependencyPTS,packets[scan].pts);
+          scan++;
+        }
+        const edge=pts[k+1]?.pts;
+        if(edge!==undefined&&maxDependencyPTS<edge){
+          if(edge<p1)earlierEnd=edge;
+          else if(edge>p1){laterEnd=edge;break;}
+        }
+      }
+    }
+    segments.push({p0,p1,refs,earlierEnd,laterEnd});
+  }
+  const ranges=segments.map(s=>[(s.p0-t.edits[0].media)/t.mc.scale,(s.p1-t.edits[0].media)/t.mc.scale]);
+  let prerollSamples=0,postrollSamples=0,videoBytes=0;
+  const residual=[];
+  for(let i=0;i<segments.length;i++){
+    const {p0,p1,refs,earlierEnd,laterEnd}=segments[i];
+    let before=0,after=0,beforeMin=p0,afterMax=p1;
+    for(const f of refs){
+      videoBytes+=f.size;
+      if(f.pts<p0){before++;beforeMin=Math.min(beforeMin,f.pts);}
+      if(f.pts>=p1){after++;afterMax=Math.max(afterMax,f.pts+f.duration);}
+    }
+    prerollSamples+=before;postrollSamples+=after;
+    residual.push({interval:i,prerollSamples:before,postrollSamples:after,
+      prerollSeconds:(p0-beforeMin)/t.mc.scale,postrollSeconds:(afterMax-p1)/t.mc.scale,
+      safeEarlierEnd:earlierEnd===null?null:(earlierEnd-t.edits[0].media)/t.mc.scale,
+      safeLaterEnd:laterEnd===null||laterEnd>(segments[i+1]?.p0??Infinity)?null:(laterEnd-t.edits[0].media)/t.mc.scale});
+  }
+  return {x,t,segments,ranges,packetCount:packets.length,prerollSamples,postrollSamples,videoBytes,residual};
+}
+export async function inspectRemuxPlan(file,keepSeconds,{signal}={}){
+  const p=await plan(file,keepSeconds,signal);
+  return {keepSeconds:p.ranges,durationSeconds:p.ranges.reduce((s,[a,b])=>s+b-a,0),sourceVideoSamples:p.packetCount,outputVideoSamples:p.segments.reduce((s,x)=>s+x.refs.length,0),prerollSamples:p.prerollSamples,postrollSamples:p.postrollSamples,videoBytes:p.videoBytes,residual:p.residual};
+}
+
+function tableOut(type,width,rows,fn,version=0){
+  const b=new Uint8Array(8+width*rows.length),d=view(b);b[0]=version;d.setUint32(4,rows.length);
+  rows.forEach((v,i)=>fn(d,8+width*i,v));return box(type,b);
+}
+function rle(values){
+  const rows=[];
+  for(const n of values){
+    if(n===rows.at(-1)?.[1])rows.at(-1)[0]++;
+    else rows.push([1,n]);
+  }
+  return rows;
+}
+const two=(d,p,[a,b])=>{d.setUint32(p,a);d.setUint32(p+4,b);};
+function patchedTrack(x,t,stbl,mediaLength,movieLength,edits,mediaScale){
+  const {b}=x,mdia=one(t.children,'mdia'),md=boxes(b,mdia.q,mdia.e),mh=one(md,'mdhd'),mf=one(md,'minf');
+  let ml=durationBox(b,mh,mediaLength);
+  if(mediaScale!==t.mc.scale)view(ml).setUint32(8+(t.mc.v?20:12),mediaScale);
+  const media=box('mdia',join(md.map(z=>z.type==='mdhd'?ml:z.type==='minf'
+    ?box('minf',join(boxes(b,mf.q,mf.e).map(k=>k.type==='stbl'?stbl:from(b,k))))
+    :from(b,z))));
+  return box('trak',join([durationBox(b,t.tk,movieLength),makeEdts(edits,[]),media,...t.children.filter(z=>['udta'].includes(z.type)).map(z=>from(b,z))]));
+}
+function audioStsd(audio){
+  if(audio.stsd){const z=audio.stsd;const h=head(z,0,z.length);if(h.type!=='stsd'||h.e!==z.length)fail('録音の設定が不正です。');return z;}
+  const {description,channels,sampleRate}=audio;
+  if(!(description instanceof Uint8Array)||description.length<2||description.length>96||description[0]>>3!==2||![1,2].includes(channels)||sampleRate>65535)fail('AAC音声の設定が不正です。');
+  const desc=(tag,v)=>join([Uint8Array.of(tag,v.length),v]);
+  const cfg=desc(4,join([Uint8Array.of(0x40,0x15),new Uint8Array(11),desc(5,description)]));
+  const es=desc(3,join([Uint8Array.of(0,1,0),cfg,desc(6,Uint8Array.of(2))]));
+  const sample=new Uint8Array(28),d=view(sample);
+  d.setUint16(6,1);d.setUint16(16,channels);d.setUint16(18,16);d.setUint32(24,sampleRate*65536);
+  return box('stsd',join([Uint8Array.of(0,0,0,0,0,0,0,1),box('mp4a',join([sample,box('esds',join([new Uint8Array(4),es]))]))]));
+}
+function rebuildTable(stsd,packets,isVideo){
+  const chunks=[],sz=new Uint8Array(12+4*packets.length),d=view(sz);d.setUint32(8,packets.length);
+  packets.forEach((p,i)=>{
+    d.setUint32(12+4*i,p.size);const old=chunks.at(-1);
+    if(old&&old.count<64&&p.out===old.end){old.count++;old.end+=p.size;}
+    else chunks.push({offset:p.out,count:1,end:p.out+p.size});
+  });
+  const stsc=[];chunks.forEach((c,i)=>{if(c.count!==chunks[i-1]?.count)stsc.push([i+1,c.count]);});
+  return box('stbl',join([stsd,tableOut('stts',8,rle(packets.map(p=>p.duration)),two),
+    ...(isVideo?[tableOut('ctts',8,rle(packets.map(p=>p.comp)),two),
+      tableOut('stss',4,packets.flatMap((p,i)=>p.sync?[i+1]:[]),(d,o,n)=>d.setUint32(o,n)),
+      box('sdtp',join([new Uint8Array(4),Uint8Array.from(packets,p=>p.dep|| (p.sync?32:16))]))]:[]),
+    tableOut('stsc',12,stsc,(d,o,[a,b])=>{two(d,o,[a,b]);d.setUint32(o+8,1);}),box('stsz',sz),
+    tableOut('co64',8,chunks,(d,o,p)=>d.setBigUint64(o,BigInt(p.offset)))]));
+}
+export async function remuxMov(file,keepSeconds,writable,{audio,signal,onProgress=()=>{},allowPostroll=false}={}){
+  try{
+    const {x,t,segments,ranges,packetCount,postrollSamples,prerollSamples,videoBytes,residual}=await plan(file,keepSeconds,signal);
+    if(postrollSamples&&!allowPostroll)fail('この切り方には終点より後の映像フレームが必要です。書き出しを止めました。該当する終点：'+residual.filter(r=>r.postrollSamples).slice(0,8).map(r=>ranges[r.interval][1].toFixed(3)+'秒').join('、'));
+    const at=x.tracks.find(q=>q.handler==='soun');
+    if(at&&!audio)fail('音声をつなげられなかったので、動画を書き出しませんでした。');
+    if(audio&&!at)fail('元動画に音声がありません。');
+    const ftyp=one(x.top,'ftyp'),brand=await load(file,ftyp.p,ftyp.e);
+    const vp=[],ap=[],edits=[];
+    // Prefer the video timescale for the movie when the source clock is coarse.
+    const ms=t.mc.scale;
+    const mv=from(x.b,x.mvhd).slice();view(mv).setUint32(x.mvhd.q-x.mvhd.p+(x.movie.v?20:12),ms);
+    const localHeader=head(mv,0,mv.length);
+    // With no hidden pictures, concatenate the presentation clocks directly.
+    const continuous=!prerollSamples&&!postrollSamples;
+    let mo=16+brand.length,vdts=0,vend=0,visible=0,minComp=0;
+    for(const s of segments){
+      let min=Infinity,max=-Infinity;
+      for(const p of s.refs){min=Math.min(min,p.pts);max=Math.max(max,p.pts+p.duration);}
+      const shift=continuous?visible-s.p0:Math.max(vdts-s.refs[0].dts,vend-Math.min(min,s.p0));
+      const duration=s.p1-s.p0,media=shift+s.p0;
+      if(duration<=0)fail('残す範囲が正しくありません。');
+      edits.push({duration,media});visible+=duration;vend=shift+Math.max(max,s.p1);
+      for(const p of s.refs){
+        const comp=p.pts+shift-vdts;
+        minComp=Math.min(minComp,comp);
+        vp.push({...p,comp,out:mo});mo+=p.size;vdts+=p.duration;
+      }
+    }
+    if(minComp<0){for(const p of vp)p.comp-=minComp;for(const e of edits)e.media-=minComp;vend-=minComp;}
+    if(continuous)edits.splice(0,edits.length,{duration:visible,media:edits[0].media});
+    if(vp.some(p=>p.comp<0||p.comp>0x7fffffff))fail('映像の表示時刻を安全に保存できません。');
+    let adur=0,aeditStart=0;
+    if(audio){
+      if(!Number.isInteger(audio.sampleRate)||audio.sampleRate<8000||audio.sampleRate>96000||!audio.packets?.length)fail('音声データが不正です。');
+      aeditStart=audio.mediaStart??0;
+      for(const p of audio.packets){
+        const size=p.data?.length??p.size;
+        if(!Number.isSafeInteger(size)||size<=0||size>4*1024*1024||!Number.isInteger(p.duration)||p.duration<=0||p.duration>0xffffffff||
+          (!p.data&&(!audio.file||!Number.isSafeInteger(p.offset)||p.offset<0||p.offset+size>audio.file.size)))fail('音声データが不正です。');
+        ap.push({...p,size,out:mo});mo+=size;adur+=p.duration;
+      }
+      if(!Number.isSafeInteger(aeditStart)||aeditStart<0||adur-aeditStart<rescale(visible,ms,audio.sampleRate)-1)fail('つなげた音声が映像より短いため書き出せません。');
+    }
+    const stsd=from(x.b,one(t.tables,'stsd'));
+    const tracks=[patchedTrack(x,t,rebuildTable(stsd,vp,true),Math.max(vdts,vend),visible,edits,ms)];
+    if(at)tracks.push(patchedTrack(x,at,rebuildTable(audioStsd(audio),ap,false),adur,visible,[{duration:visible,media:aeditStart}],audio.sampleRate));
+    // Drop ancillary capture/timed metadata tracks so nothing outside the trim
+    // enters mdat. Preserve the video sample description, including HEVC,
+    // Dolby Vision and color, plus track matrix and optional HDR udta.
+    const moov=box('moov',join([durationBox(mv,localHeader,visible),...tracks]));
+    const mdat=new Uint8Array(16),d=view(mdat);d.setUint32(0,1);mdat.set([109,100,97,116],4);d.setBigUint64(8,BigInt(mo-brand.length));
+    const total=mo+moov.length;
+    let wrote=0; const write=async b=>{done(signal);await writable.write(b);wrote+=b.length;onProgress(wrote/total);};
+    await write(brand);await write(mdat);
+    async function savePackets(packets,source){
+      for(let i=0;i<packets.length;){
+        const p=packets[i++];if(p.data){await write(p.data);continue;}
+        let at=p.offset,end=at+p.size;
+        while(i<packets.length&&!packets[i].data&&packets[i].offset===end&&end+packets[i].size-at<=4*1024*1024)end+=packets[i++].size;
+        while(at<end){const next=Math.min(end,at+4*1024*1024);await write(await load(source,at,next));at=next;}
+      }
+    }
+    await savePackets(vp,file);if(audio)await savePackets(ap,audio.file);
+    await write(moov);await writable.close();
+    return {durationSeconds:visible/ms,keepSeconds:ranges,bytes:total,sourceVideoSamples:packetCount,outputVideoSamples:vp.length,prerollSamples,postrollSamples,videoBytes,residual};
+  }catch(e){if(writable.abort)try{await writable.abort()}catch{}throw e;}
+}

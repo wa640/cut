@@ -1,0 +1,90 @@
+{
+  "small": {
+    "id": "Xenova/whisper-small",
+    "revision": "2d67713f236afa48a18992566e7647f6ca848e13",
+    "totalDownloadBytes": 302134610,
+    "files": [
+      {
+        "path": "config.json",
+        "bytes": 2232,
+        "url": "https://huggingface.co/Xenova/whisper-small/resolve/2d67713f236afa48a18992566e7647f6ca848e13/config.json"
+      },
+      {
+        "path": "generation_config.json",
+        "bytes": 3837,
+        "url": "https://huggingface.co/Xenova/whisper-small/resolve/2d67713f236afa48a18992566e7647f6ca848e13/generation_config.json"
+      },
+      {
+        "path": "preprocessor_config.json",
+        "bytes": 339,
+        "url": "https://huggingface.co/Xenova/whisper-small/resolve/2d67713f236afa48a18992566e7647f6ca848e13/preprocessor_config.json"
+      },
+      {
+        "path": "tokenizer.json",
+        "bytes": 2480466,
+        "url": "https://huggingface.co/Xenova/whisper-small/resolve/2d67713f236afa48a18992566e7647f6ca848e13/tokenizer.json"
+      },
+      {
+        "path": "tokenizer_config.json",
+        "bytes": 282683,
+        "url": "https://huggingface.co/Xenova/whisper-small/resolve/2d67713f236afa48a18992566e7647f6ca848e13/tokenizer_config.json"
+      },
+      {
+        "path": "onnx/encoder_model_q4.onnx",
+        "bytes": 66134815,
+        "url": "https://huggingface.co/Xenova/whisper-small/resolve/2d67713f236afa48a18992566e7647f6ca848e13/onnx/encoder_model_q4.onnx",
+        "publishedSha256": "7deb48a1db0bc4fb737fdde0d893c9064c678f4c608f2c5d6ca1af8048d610a1"
+      },
+      {
+        "path": "onnx/decoder_model_merged_q4.onnx",
+        "bytes": 233230238,
+        "url": "https://huggingface.co/Xenova/whisper-small/resolve/2d67713f236afa48a18992566e7647f6ca848e13/onnx/decoder_model_merged_q4.onnx",
+        "publishedSha256": "7de7841243c9f128780dbd18949bca0c7291866f1435b8dafb577bbf445e973b"
+      }
+    ]
+  },
+  "kotoba": {
+    "id": "willopcbeta/kotoba-whisper-v2.2-ONNX",
+    "revision": "6ef91f73abcb5380e04de3d3a1c8f56d6d75b810",
+    "totalDownloadBytes": 537587006,
+    "files": [
+      {
+        "path": "config.json",
+        "bytes": 1448,
+        "url": "https://huggingface.co/willopcbeta/kotoba-whisper-v2.2-ONNX/resolve/6ef91f73abcb5380e04de3d3a1c8f56d6d75b810/config.json"
+      },
+      {
+        "path": "generation_config.json",
+        "bytes": 3898,
+        "url": "https://huggingface.co/willopcbeta/kotoba-whisper-v2.2-ONNX/resolve/6ef91f73abcb5380e04de3d3a1c8f56d6d75b810/generation_config.json"
+      },
+      {
+        "path": "preprocessor_config.json",
+        "bytes": 316,
+        "url": "https://huggingface.co/willopcbeta/kotoba-whisper-v2.2-ONNX/resolve/6ef91f73abcb5380e04de3d3a1c8f56d6d75b810/preprocessor_config.json"
+      },
+      {
+        "path": "tokenizer.json",
+        "bytes": 3930645,
+        "url": "https://huggingface.co/willopcbeta/kotoba-whisper-v2.2-ONNX/resolve/6ef91f73abcb5380e04de3d3a1c8f56d6d75b810/tokenizer.json"
+      },
+      {
+        "path": "tokenizer_config.json",
+        "bytes": 2117,
+        "url": "https://huggingface.co/willopcbeta/kotoba-whisper-v2.2-ONNX/resolve/6ef91f73abcb5380e04de3d3a1c8f56d6d75b810/tokenizer_config.json"
+      },
+      {
+        "path": "onnx/encoder_model_q4f16.onnx",
+        "bytes": 369954722,
+        "url": "https://huggingface.co/willopcbeta/kotoba-whisper-v2.2-ONNX/resolve/6ef91f73abcb5380e04de3d3a1c8f56d6d75b810/onnx/encoder_model_q4f16.onnx",
+        "publishedSha256": "12e37d6eed62c32499b8c8c80975a78a18d201277b54ab00e3ad7021b7a94f9c"
+      },
+      {
+        "path": "onnx/decoder_model_merged_q4f16.onnx",
+        "bytes": 163693860,
+        "url": "https://huggingface.co/willopcbeta/kotoba-whisper-v2.2-ONNX/resolve/6ef91f73abcb5380e04de3d3a1c8f56d6d75b810/onnx/decoder_model_merged_q4f16.onnx",
+        "publishedSha256": "015a4fbc0b9a2d6f2e54897499404e35ac8b8f3444fcfe9cc409070707130617"
+      }
+    ]
+  }
+}

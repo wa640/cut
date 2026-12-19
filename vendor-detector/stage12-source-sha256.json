@@ -1,0 +1,20 @@
+{
+  "sourceArchive": "動画の間カット_ANCHOR12_macOS12_Intel.zip",
+  "sourceFiles": {
+    "engine.py": "f3404c63a7835b20df43d819792ec882db3f6350e2780d04c253754e5c3b5202",
+    "filler.py": "2dfb7b4db4d6da698ac28a911ddc03213223ad55c734edb1e28d148da043bb6c",
+    "retake.py": "33b21bf47ed5271ac01a9ea0ba97c48a127fc6474b74119b1233374f6a3d5e15",
+    "verified.py": "5b19d9991d47056e744a31c4bb7cf13e550743775c18c10eaf5acfb3abe91bff",
+    "voiceproof.py": "9a3e5103103a55ee0cfed7f407d10f1b6b9fadbe4fa06261414866cdfbde9e11",
+    "blocks6.py": "d6b6df927a3b2f33569bc2229b16d8c27d1c8ff0ae22de233369368896b71333",
+    "blocks7.py": "bd73e1d6300cd2437ec9ab9a137831990d392c0c316013696dc30d5194cc626c",
+    "inline7.py": "f727aff4dc7bbdc99a797a7ff8d72c0db2ed590c8362ab3756a328cc9d73c30e",
+    "review8.py": "5ec79671c63e744b84f1f979fcbcda5218c1ec25edf03c5cc07096ba4cc03675",
+    "review9.py": "a0e4fee0d943713a44df565687b9ce85ea4bfc62c525f019b19ad6b239cb3f32",
+    "review10.py": "813d284bd09907c8e3a808f49e137376a3e007956cbdfbb7bcc80408d110c55b",
+    "review11.py": "f84a8214c2afa4e74b441c8a86c6d883a4f3466732543678c4d288b043546669",
+    "review12.py": "b440a487942b539b11a40504d1b581eb068b2b487d5cb1ac52b50e9368b6821c",
+    "transcribe5.py": "ee0aba251854b855a1438155db4ad4e84fe5ee567974f7e1ef276ad8de6e160a"
+  },
+  "browserShim": "filler.py: remove unused ssl import and prohibit the native-model download function"
+}
