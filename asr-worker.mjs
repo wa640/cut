@@ -1,3 +1,4 @@
+import {withWasmProbe} from './asr-probe.mjs';
 import { MODELS, MODEL_CACHE, modelURL } from './asr-models.mjs';
 let runtimePromise;
 
@@ -102,6 +103,12 @@ const transcribe = async (data, id) => {
     active=model;activeBackend=backend;
     return {model,backend,bytes:spec.bytes,cached:!missing.length};
   }
+  if(action==='dispose'){
+    const previous=recognizer;
+    recognizer=null;active=null;activeBackend=null;
+    await previous?.dispose();
+    return {disposed:true};
+  }
   if(action==='infer') {
     if(!recognizer) throw new Error('先にモデルを準備してください。');
     const pcm=data.pcm;
@@ -110,14 +117,28 @@ const transcribe = async (data, id) => {
     const secs=pcm.length/16000;
     const mark=performance.now();
     progress(id,{phase:'inference',status:'start',model:active,backend:activeBackend,audioSeconds:secs,pass:options?.pass});
-    const settings={language:'ja',task:'transcribe',condition_on_prev_tokens:false,no_repeat_ngram_size:0,do_sample:false,max_new_tokens:Math.min(196,Math.max(18,Math.ceil(secs*15)))};
+    const settings={language:'ja',task:'transcribe',condition_on_prev_tokens:false,use_cache:true,num_beams:1,num_return_sequences:1,no_repeat_ngram_size:0,do_sample:false,max_new_tokens:options?.memorySafe?Math.min(96,Math.max(32,Math.ceil(secs*12))):Math.min(196,Math.max(18,Math.ceil(secs*15)))};
+    let tokenBudgetReached=false,generatedTokens=0;
+    const run=async timestamps=>{
+      let first=true,last=null;generatedTokens=0;
+      const streamer={put(batch){
+        if(first){first=false;return;}
+        const tokens=batch[0]||[];generatedTokens+=tokens.length;
+        if(tokens.length)last=Number(tokens.at(-1));
+      },end(){}};
+      const output=await recognizer(pcm,{...settings,streamer,return_timestamps:timestamps});
+      const eos=recognizer.model.generation_config?.eos_token_id??recognizer.model.config.eos_token_id;
+      const stopIDs=Array.isArray(eos)?eos:[eos];
+      tokenBudgetReached=generatedTokens>=settings.max_new_tokens&&!stopIDs.includes(last);
+      return output;
+    };
     let result, mode=options?.lightTimings?'segment':'word';
-    try {result=await recognizer(pcm,{...settings,return_timestamps:mode==='segment'?true:'word'});}
+    try {result=await run(mode==='segment'?true:'word');}
     catch (error) {
       // Some exports do not expose attention-based token alignment. Preserve
       // the text with segment timings, rather than inventing word times.
       if(mode==='segment'||!/attention|alignment|timestamp/i.test(String(error?.message||error))) throw error;
-      result=await recognizer(pcm,{...settings,return_timestamps:true});
+      result=await run(true);
       mode='segment';
     }
     const text=String(result.text||'');
@@ -129,7 +150,7 @@ const transcribe = async (data, id) => {
     }).filter(x=>x.text);
     if(!words.length&&text) words.push({text,start,end:null,timed:false,p:0});
     progress(id,{phase:'inference',status:'done',model:active,backend:activeBackend,audioSeconds:secs,pass:options?.pass});
-    return {text,words,elapsedMs:performance.now()-mark,audioSeconds:secs,timestampMode:mode,model:active,backend:activeBackend};
+    return {text,words,elapsedMs:performance.now()-mark,audioSeconds:secs,timestampMode:mode,tokenBudgetReached,generatedTokens,maxNewTokens:settings.max_new_tokens,model:active,backend:activeBackend};
   }
   throw new Error('文字起こし操作を認識できませんでした。');
 };
@@ -139,7 +160,7 @@ self.addEventListener('message',({data})=>{
   const id=data?.id;
   if(!Number.isInteger(id))return;
   taskQueue=taskQueue.then(async()=>{
-    try {postMessage({id,value:await transcribe(data,id)});}
+    try {postMessage({id,value:await withWasmProbe(bytes=>progress(id,{phase:'memory',...bytes}),()=>transcribe(data,id))});}
     catch (e){postMessage({id,error:e?.message||String(e),code:e?.code||''});}
   });
 });

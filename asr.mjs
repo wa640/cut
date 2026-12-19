@@ -43,6 +43,7 @@ export function createASR({onProgress=()=>{}}={}) {
       const pcm=exclusive?input:input.slice();
       return call({action:'infer',pcm,options},[pcm.buffer]);
     },
+    dispose:()=>call({action:'dispose'}),
     close(){
       if(closed)return;
       closed=true;w.terminate();fail(new DOMException('文字起こしを停止しました。','AbortError'));

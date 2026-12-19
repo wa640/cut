@@ -5,14 +5,20 @@ import {pcmStore} from './pcmstore.mjs';
 import {createJournal} from './diagnostic.mjs';
 
 const $=id=>document.getElementById(id);
-const nodes=Object.fromEntries(['cap','file','current','preview','model','modelType','transcribe','cancel','job','progress','find','full','fullText','suggestions','lines','from','to','cut','undo','cuts','export','share','download','offline','measure','measurement','interrupted','previewLoad','backend'].map(id=>[id,$(id)]));
+const nodes=Object.fromEntries(['cap','file','current','preview','model','modelType','transcribe','cancel','job','progress','find','full','fullText','suggestions','lines','from','to','cut','undo','cuts','export','share','download','offline','measure','measurement','interrupted','previewLoad','backend','memory'].map(id=>[id,$(id)]));
 let input=null, key='', info=null, df=null, state=null, active=null, playback=null, output=null, downloadable=null, undo=[], offlineReady=false;
 const journal=createJournal();
 try{const old=localStorage.getItem('silencecut-ipad-backend-v3');if(['webgpu','wasm'].includes(old))nodes.backend.value=old;else if(!navigator.gpu)nodes.backend.value='wasm';}catch{}
 const backendLabel=b=>b==='wasm'?'CPU（WASM）':'GPU（WebGPU）';
-const modelBytes={base:145200000,small:302134610,kotoba:537587006};
+const modelBytes={tiny:98514970,base:145200000,small:302134610,kotoba:537587006};
 const sizeText=n=>!Number.isFinite(n)?'不明':n>=1e9?(n/1e9).toFixed(2)+' GB':(n/1e6).toFixed(2)+' MB';
 const videoMeta=()=>({name:input?.name,size:input?.size,duration:info?.durationSeconds});
+function memoryText(e,history=[]){
+ const mib=n=>(n/1048576).toFixed(1)+' MiB';
+ const last=e?.wasmBytes==null?history.findLast(x=>x.wasmBytes!=null):null;
+ return 'WASM確保枠：'+(e?.wasmBytes==null?(last?'この段階は未取得（直前 '+mib(last.wasmBytes)+'）':'未取得'):mib(e.wasmBytes))+
+  (e?.jsHeapBytes==null?'':'。JSヒープ：'+mib(e.jsHeapBytes))+'。';
+}
 function showInterrupted(entry){
  if(!entry)return;
  const {video,phase,events}=entry,e=events.at(-1);
@@ -21,7 +27,7 @@ function showInterrupted(entry){
   (video.name?' 同じ動画を選び直してください：'+video.name+' ／ '+sizeText(video.size)+' ／ '+(video.duration==null?'長さ不明':fmt(video.duration))+'。':'')+
   (e?.chunk?' 区間 '+e.chunk+(e.totalChunks?'／'+e.totalChunks:'')+'。':'')+
   (e?.estimatedBytes==null?'':' その段階の目安：'+sizeText(e.estimatedBytes)+'。')+
-  (e?.detail?' '+e.detail:'')+' 実際のSafari・GPUメモリ量は測れません。';
+  (e?.detail?' '+e.detail:'')+' '+memoryText(e,events)+' Safari全体・GPUの使用量ではありません。';
 }
 showInterrupted(journal.interrupted());
 async function logTask(signal,work){
@@ -195,8 +201,9 @@ nodes.file.onchange=()=>void task(async signal=>{
  note(found?'続きから作業できます。':'元の動画は変更しません。');
  paint();
 });
-async function getAsr(model,backend=nodes.backend.value){
+async function getAsr(model,backend=nodes.backend.value,report){
  return (await import('./asr.mjs')).createASR({onProgress:p=>{
+  if(report){report(p);return;}
   if(p?.phase==='prepare'&&(p.status==='runtime'||p.status==='session')){
    const phase=p.status==='runtime'?'文字起こしエンジンを開く '+backendLabel(backend):'モデル読込 '+backendLabel(backend);
    journal.record(phase,{estimatedBytes:modelBytes[model],detail:'モデルの保存サイズの目安。GPU使用量ではありません。'});
@@ -280,49 +287,95 @@ async function monoOnDisk(limit,signal){
 }
 async function transcribe(signal,measure=false){
  if(!input||!info)return;
- releasePreview();nodes.measurement.hidden=true;
+ releasePreview();nodes.measurement.hidden=true;nodes.memory.hidden=true;
  const model=nodes.modelType.value,backend=nodes.backend.value;
- if(backend==='wasm'&&model==='kotoba')throw Error('CPUでは「Whisper Base」または「Whisper Small」を選んでください。');
+ if(backend==='wasm'&&model==='kotoba')throw Error('CPUでは Whisper Tiny・Base・Small のいずれかを選んでください。');
  if(!measure&&state.model&&state.model!==model){
   if(!window.confirm('別のモデルで文字起こしをやり直します。保存したカットは残りますが、前の文字起こしと未採用の候補を消します。続けますか？'))return;
   Object.assign(state,{model:null,firstAt:0,secondAt:0,base:[],groups:[],secondary:[],suggestions:[],plan:null,detectInfo:null});
   await store();paint();
  }
  const started=performance.now(),end=measure?Math.min(30,info.durationSeconds):info.durationSeconds;
- let asr=null,firstSize=10;
+ const firstSize=5;
+ let asr=null,capped=0;
  const stop=()=>asr?.close();
- const closeAsr=async()=>{if(asr){await asr.close();asr=null;}};
  signal.addEventListener('abort',stop,{once:true});
- const launch=async()=>{
-  safeSignal();note('保存済みのモデルを開いています。');
-  journal.record('モデル読込 '+backendLabel(backend),{estimatedBytes:modelBytes[model],detail:'モデルの保存サイズの目安。GPU使用量ではありません。'});
-  asr=await getAsr(model,backend);await asr.init({model,backend,allowDownload:false});safeSignal();
+ const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+ const closeAsr=async()=>{
+  const w=asr;if(!w)return;
+  if(!signal.aborted&&w.dispose){
+   let timer;
+   try{await Promise.race([w.dispose(),new Promise(resolve=>{timer=setTimeout(resolve,750);})]);}
+   catch{}finally{clearTimeout(timer);}
+  }
+  w.close();asr=null;
+  if(!signal.aborted)await delay(160);
  };
- const recordRange=(phase,chunk,totalChunks,a,b)=>journal.record(phase+' '+backendLabel(backend),{chunk,totalChunks,estimatedBytes:Math.round((b-a)*16000*4),detail:'音声入力のサイズの目安。モデルやGPUは含みません。 '+fmt(a)+'〜'+fmt(b)});
+ async function one(pcm,{phase,chunk,totalChunks,a,b,pad=0,pass=1}){
+  safeSignal();
+  let memory={wasmBytes:null,jsHeapBytes:null},stage='モデル読込',lastRecord='';
+  const record=()=>{
+   const running=stage===phase;
+   const e={chunk,totalChunks,...memory,
+    estimatedBytes:running?Math.round((b-a+pad*2)*16000*4):modelBytes[model],
+    detail:('Whisper '+model+'。')+(running?'音声入力：':'モデルの保存サイズ。対象区間：')+fmt(a)+'〜'+fmt(b)};
+   const label=stage+' '+backendLabel(backend);
+   const stamp=JSON.stringify([label,e]);if(stamp===lastRecord)return;
+   lastRecord=stamp;journal.record(label,e);
+   nodes.memory.hidden=false;nodes.memory.textContent=memoryText(e)+' Safari全体・GPUの使用量ではありません。';
+  };
+  try{
+   record();note('保存済みのモデルを開いています。区間 '+chunk+'／'+totalChunks);
+   asr=await getAsr(model,backend,p=>{
+    if(p?.phase==='memory'){
+     memory={wasmBytes:p.wasmBytes??memory.wasmBytes,jsHeapBytes:p.jsHeapBytes??memory.jsHeapBytes};
+     record();
+    }else if(p?.phase==='prepare'&&(p.status==='runtime'||p.status==='session')){
+     stage=p.status==='runtime'?'文字起こしエンジンを開く':'モデル読込';record();
+    }
+   });
+   await asr.init({model,backend,allowDownload:false});safeSignal();
+   stage=phase;record();
+   note(phase+'　区間 '+chunk+'／'+totalChunks+'（'+fmt(a)+'〜'+fmt(b)+'）');
+   const packet=await asr.infer(await readMono16(pcm,a,b,pad),{start:a-pad,pass,transfer:true,memorySafe:true});
+   safeSignal();stage='モデルとメモリを解放';record();return packet;
+  }finally{await closeAsr();}
+ }
+ async function smallSegments(pcm,opts){
+  const {phase,chunk,totalChunks,a,b,pad=0,pass=1}=opts;
+  const packets=[];
+  const run=async(l,r,depth=0)=>{
+   const q=await one(pcm,{phase,chunk,totalChunks,a:l,b:r,pad,pass});
+   if(q.tokenBudgetReached&&depth<2&&r-l>=2.5){
+    const m=Math.round((l+r)*8000)/16000;await run(l,m,depth+1);await run(m,r,depth+1);
+   }else{
+    if(q.tokenBudgetReached)capped++;
+    packets.push({...q,words:rowsAt(q,l-pad,r+pad)});
+   }
+  };
+  for(let p=a;p<b-.00001;){
+   const edge=Math.min(b,p+firstSize);
+   await run(p,edge);p=edge;
+  }
+  return {text:packets.map(p=>p.text||'').join(''),words:packets.flatMap(p=>p.words)};
+ }
  try{
   const pcm=await monoOnDisk(end,signal);
   if(measure){
-   await launch();
    let preview=[],k=0;
    for(let a=0;a<end-.00001;){
     const b=Math.min(end,a+firstSize);
-    recordRange('30秒テストの文字起こし',++k,Math.ceil(end/firstSize),a,b);
-    note('30秒テスト　'+fmt(b)+'まで');
-    const packet=await asr.infer(await readMono16(pcm,a,b),{start:a,pass:1,transfer:true});
+    const packet=await smallSegments(pcm,{phase:'30秒テストの文字起こし',chunk:++k,totalChunks:Math.ceil(end/firstSize),a,b});
     safeSignal();preview.push(String(packet.text||''));a=b;progress(.24+.76*b/end);
    }
-   await closeAsr();
    const elapsed=((performance.now()-started)/1000).toFixed(1);
    nodes.measurement.hidden=false;nodes.measurement.textContent='最初の'+fmt(end)+'のテスト結果：'+(preview.join(' ').trim()||'文字は検出されませんでした。');
-   note('30秒テスト完了：'+elapsed+'秒。'+backendLabel(backend)+'。音声準備とモデル読込を含みます。');return;
+   note('30秒テスト完了：'+elapsed+'秒。'+backendLabel(backend)+'。音声準備とモデル読込を含みます。'+(capped?' 上限に達した区間は聞き直してください。':''));return;
   }
-  if(state.firstAt<end-.00001){await launch();state.model=model;await store();}
   for(let a=state.firstAt;a<end-.00001;){
    safeSignal();const b=Math.min(end,a+firstSize);
-   recordRange('1回目の文字起こし',state.base.length+1,state.base.length+Math.ceil((end-a)/firstSize),a,b);
-   note('1回目の文字起こし　'+fmt(a)+'／'+fmt(end));
-   const packet=await asr.infer(await readMono16(pcm,a,b),{start:a,pass:1,transfer:true});
-   safeSignal();state.base.push({start:a,end:b,text:String(packet.text||''),words:rowsAt(packet,a,b)});
+   const packet=await smallSegments(pcm,{phase:'1回目の文字起こし',chunk:state.base.length+1,totalChunks:state.base.length+Math.ceil((end-a)/firstSize),a,b});
+   safeSignal();state.model=model;state.base.push({start:a,end:b,text:packet.text,words:packet.words});
    state.firstAt=b;a=b;await store();progress(.24+.37*b/end);
   }
   if(!state.plan){
@@ -335,15 +388,11 @@ async function transcribe(signal,measure=false){
    state.secondary=[];state.secondAt=0;await store();
   }
   const {groups,work,voice,quiet}=state.plan;
-  if(state.secondAt<work.length&&!asr)await launch();
   for(let k=state.secondAt;k<work.length;k++){
    safeSignal();
    const [i,j,s,z,a,b]=work[k],pad=.7;
-   recordRange('2回目の文字起こし',k+1,work.length,a,b);
-   note('2回目の文字起こし　声のまとまり '+(k+1)+'／'+work.length);
-   const packet=await asr.infer(await readMono16(pcm,a,b,pad),{start:a-pad,pass:2,transfer:true});
-   safeSignal();const words=rowsAt(packet,a-pad,b+pad);
-   state.secondary.push({i,j,s,z,text:String(packet.text||''),words});
+   const packet=await smallSegments(pcm,{phase:'2回目の文字起こし',chunk:k+1,totalChunks:work.length,a,b,pad,pass:2});
+   safeSignal();state.secondary.push({i,j,s,z,text:packet.text,words:packet.words});
    state.secondAt=k+1;await store();progress(.61+.39*state.secondAt/Math.max(1,work.length));
   }
   await closeAsr();
@@ -365,7 +414,7 @@ async function transcribe(signal,measure=false){
   }
   state.groups=ready;state.detectInfo={voice,quiet,voiceThreshold:voice,quietThreshold:quiet,offset};
   await store();
-  note('文字起こしが終わりました。「言い直し候補を探す」へ進めます。');paint();
+  note('文字起こしが終わりました。'+(capped?'上限に達した区間は聞き直してください。':'「言い直し候補を探す」へ進めます。'));paint();
  }finally{signal.removeEventListener('abort',stop);await closeAsr();}
 }
 nodes.transcribe.onclick=()=>void task(signal=>logTask(signal,()=>transcribe(signal)));

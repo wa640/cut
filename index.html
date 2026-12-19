@@ -6,7 +6,7 @@
 <link rel="stylesheet" href="./app.css"><script type="module" src="./app.mjs"></script>
 <title>動画の間カット｜iPad単体</title></head>
 <body><main>
-<header class="top"><p class="tag">iPad単体・v3 軽量文字起こし</p><h1>動画の間カット</h1>
+<header class="top"><p class="tag">iPad単体・v4 区間ごとにメモリ解放</p><h1>動画の間カット</h1>
 <p>映像・音声・文字は端末内で処理します。Macとの接続は不要です。</p><p id="cap" role="status">Safariの機能を確認中…</p></header>
 <section aria-labelledby="filehead"><h2 id="filehead">1. 動画を選ぶ</h2>
 <label class="pick button">写真またはファイルからMOVを選ぶ<input id="file" type="file" accept="video/*,.mov,.mp4"></label>
@@ -14,9 +14,9 @@
 <p id="current" role="status"></p><p id="interrupted" class="warn" role="status" hidden></p><button id="previewLoad" disabled>元の動画を再生</button><video id="preview" controls playsinline preload="none" hidden></video>
 </section>
 <section aria-labelledby="texthead"><h2 id="texthead">2. 文字起こしと候補</h2>
-<div class="row"><label>文字起こしモデル<select id="modelType"><option value="base">Whisper Base（省メモリ・約145MB）</option><option value="small" selected>Whisper Small（約302MB）</option><option value="kotoba">日本語重視（約538MB・対応GPUを確認）</option></select></label><label>処理方法<select id="backend"><option value="webgpu">GPU（WebGPU）</option><option value="wasm">CPU（WASM・速度は遅め）</option></select></label><button id="model">初回：無料モデルを準備する</button><button id="measure" disabled>最初の30秒だけ試す</button><button id="transcribe" disabled>保存した所から文字起こし</button><button id="cancel" disabled>中止</button></div>
+<div class="row"><label>文字起こしモデル<select id="modelType"><option value="tiny">Whisper Tiny（最軽量・約99MB）</option><option value="base">Whisper Base（省メモリ・約145MB）</option><option value="small" selected>Whisper Small（約302MB）</option><option value="kotoba">日本語重視（約538MB・対応GPUを確認）</option></select></label><label>処理方法<select id="backend"><option value="webgpu">GPU（WebGPU）</option><option value="wasm">CPU（WASM・速度は遅め）</option></select></label><button id="model">初回：無料モデルを準備する</button><button id="measure" disabled>最初の30秒だけ試す</button><button id="transcribe" disabled>保存した所から文字起こし</button><button id="cancel" disabled>中止</button></div>
 <p class="small">モデルとプログラムだけをダウンロードします。Safariを切り替えたり閉じたりすると処理は止まりますが、保存済みの区間から再開できます。</p>
-<p id="job" role="status" aria-live="polite"></p><p id="measurement" role="status" hidden></p><progress id="progress" max="1" value="0" hidden></progress>
+<p id="job" role="status" aria-live="polite"></p><p id="measurement" role="status" hidden></p><p id="memory" class="small" role="status" hidden></p><progress id="progress" max="1" value="0" hidden></progress>
 <div class="row"><button id="find" disabled>言い直し候補を探す</button><button id="full">削った後の全文を読む</button></div>
 <div id="fullText" class="full" hidden></div><div id="suggestions"></div><div id="lines"></div>
 </section>
