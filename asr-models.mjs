@@ -1,5 +1,14 @@
 /** Only these pinned model files can be downloaded. No media or transcript is sent. */
 const ROOT = 'https://huggingface.co/';
+const base = {
+  id:'Xenova/whisper-base',revision:'64da57285918e20ea79ea5c88eed7197933abaa8',
+  label:'Whisper Base（日本語対応・省メモリ）',dtype:'q4',
+  files:{
+    'config.json':2248,'generation_config.json':3776,'preprocessor_config.json':339,
+    'tokenizer.json':2480466,'tokenizer_config.json':282683,
+    'onnx/encoder_model_q4.onnx':18749674,'onnx/decoder_model_merged_q4.onnx':123641874,
+  },
+};
 const small = {
   id: 'Xenova/whisper-small',
   revision: '2d67713f236afa48a18992566e7647f6ca848e13',
@@ -22,7 +31,7 @@ const kotoba = {
     'onnx/decoder_model_merged_q4f16.onnx':163693860,
   },
 };
-export const MODELS=Object.freeze(Object.fromEntries(Object.entries({small,kotoba}).map(([key,m])=>[key,
+export const MODELS=Object.freeze(Object.fromEntries(Object.entries({base,small,kotoba}).map(([key,m])=>[key,
     Object.freeze({...m,files:Object.freeze(m.files), bytes:Object.values(m.files).reduce((a,b)=>a+b,0)})])));
 export const MODEL_CACHE='silencecut-asr-models-v1';
 export const modelURL=(m,file)=>ROOT+m.id+'/resolve/'+m.revision+'/'+file;

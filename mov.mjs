@@ -180,7 +180,7 @@ function videoFrames(b,t,movie){
   for(let i=1;i<len;i++)if(ordered[i]!==ordered[out-1])ordered[out++]=ordered[i];
   return {frames:ordered.subarray(0,out),frameCount,syncFrames:[...sync].sort((a,b)=>a-b)};
 }
-async function inspect(file,signal){
+async function inspect(file,signal,audioOnly=false){
   if(!file||!Number.isSafeInteger(file.size)||file.size<32)fail('MOVかMP4を選んでください。');
   const top=await tops(file,signal),moov=one(top,'moov'),ftyp=one(top,'ftyp');
   if(!top.some(x=>x.type==='mdat')||top.some(x=>['moof','mfra','sidx','styp'].includes(x.type)))fail('分割されたMOVには対応していません。');
@@ -195,6 +195,7 @@ async function inspect(file,signal){
   const tracks=atoms.filter(x=>x.type==='trak').map(x=>scanTrack(b,x,movie));
   const vids=tracks.filter(t=>t.handler==='vide');if(vids.length!==1)fail('映像トラックが1本の動画を選んでください。');
   if(tracks.filter(t=>t.handler==='soun').length>1)fail('音声トラックが複数ある動画には対応していません。');
+  if(audioOnly)return {top,b,movie,tracks};
   const {frames,frameCount,syncFrames}=videoFrames(b,vids[0],movie);
   const brand=str(await load(file,ftyp.p+ftyp.h,ftyp.p+ftyp.h+4),0);
   return {top,moov,b,atoms,mvhd,movie,tracks,frames,frameCount,syncFrames,brand};
@@ -368,7 +369,7 @@ function singleBoxTable(b,x,width){
  * decodeStartSeconds is the track's monotonic decode clock.
  */
 export async function getAudioTrack(file,{signal}={}){
-  const x=await inspect(file,signal),t=x.tracks.find(k=>k.handler==='soun');
+  const x=await inspect(file,signal,true),t=x.tracks.find(k=>k.handler==='soun');
   if(!t)fail('音声トラックがありません。');
   const sd=one(t.tables,'stsd'),entries=boxes(x.b,sd.q+8,sd.e);
   if(entries.length!==1||entries[0].type!=='mp4a')fail('AAC-LC以外の音声は未対応です。');

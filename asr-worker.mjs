@@ -1,7 +1,7 @@
 import { MODELS, MODEL_CACHE, modelURL } from './asr-models.mjs';
-import { pipeline, env } from './vendor-asr/transformers.min.mjs';
+let runtimePromise;
 
-let active = null, recognizer = null;
+let active = null, activeBackend = null, recognizer = null;
 let taskQueue=Promise.resolve();
 let cancel = new AbortController();
 const progress=(id,p)=>postMessage({id,progress:p});
@@ -9,19 +9,13 @@ const progress=(id,p)=>postMessage({id,progress:p});
 const transcribe = async (data, id) => {
   const {action,options}=data;
   if(action==='init'){
-    const {model='small',allowDownload=false}=options||{};
+    const {model='small',allowDownload=false,prepareOnly=false,backend='webgpu'}=options||{};
     const spec=MODELS[model];
     if(!spec || !Object.hasOwn(MODELS,model)) throw new Error('文字起こしモデルの指定が不明です。');
-    if(recognizer&&active===model) return {model, bytes:spec.bytes, cached:true};
-    if(!globalThis.isSecureContext) throw new Error('文字起こしはHTTPSで開いてください。');
-    if(!navigator.gpu) throw new Error('WebGPUがありません。iPadOS 26以降のSafariで開いてください。');
-    const adapter = await navigator.gpu.requestAdapter();
-    if(!adapter) throw new Error('WebGPUの準備ができません。Safariを閉じ直してください。');
-    if(spec.dtype.endsWith('f16')&&!adapter.features.has('shader-f16')) {
-      throw new Error('この端末ではWebGPUの16ビット計算を使えません。「Whisper Small」を試してください。');
-    }
+    if(backend!=='webgpu'&&backend!=='wasm') throw new Error('文字起こし方式の指定が不明です。');
+    if(!prepareOnly&&backend==='wasm'&&spec.dtype.endsWith('f16')) throw new Error('このモデルはCPU版では開けません。Whisper BaseかSmallを選んでください。');
+    if(!prepareOnly&&recognizer&&active===model&&activeBackend===backend) return {model, bytes:spec.bytes, cached:true};
     if(!globalThis.caches) throw new Error('Safariでモデルを保存できません。プライベートブラウズではない画面で開いてください。');
-    if (recognizer) {await recognizer.dispose(); recognizer=null; active=null;}
     const keyset = new Map(Object.entries(spec.files).map(([f,n])=>[modelURL(spec,f),{file:f,size:n}]));
     const cache = await caches.open(MODEL_CACHE);
     const missing=[];
@@ -61,6 +55,19 @@ const transcribe = async (data, id) => {
       stored+=meta.size;
       progress(id,{phase:'download',status:'saved',file:meta.file,loaded:stored,total:spec.bytes,ratio:stored/spec.bytes});
     }
+    if(prepareOnly) return {model,bytes:spec.bytes,cached:!missing.length,prepareOnly:true};
+    if(!globalThis.isSecureContext) throw new Error('文字起こしはHTTPSで開いてください。');
+    if(backend==='webgpu'){
+    if(!navigator.gpu) throw new Error('WebGPUがありません。iPadOS 26以降のSafariで開いてください。');
+    const adapter = await navigator.gpu.requestAdapter();
+    if(!adapter) throw new Error('WebGPUの準備ができません。Safariを閉じ直してください。');
+    if(spec.dtype.endsWith('f16')&&!adapter.features.has('shader-f16')) {
+      throw new Error('この端末ではWebGPUの16ビット計算を使えません。「Whisper Small」を試してください。');
+    }
+    }
+    if (recognizer) throw Error('別のモデルを開く前に、文字起こしを終了してください。');
+    progress(id,{phase:'prepare',status:'runtime',model,backend});
+    const {pipeline,env}=await (runtimePromise??=import('./vendor-asr/transformers.min.mjs'));
     env.localModelPath="/silencecut-internal-asr/";
     env.allowLocalModels=true;
     env.allowRemoteModels=false;
@@ -82,17 +89,18 @@ const transcribe = async (data, id) => {
     env.backends.onnx.wasm.numThreads=1;
     env.backends.onnx.wasm.proxy=false;
     env.backends.onnx.wasm.wasmPaths=new URL('./vendor-asr/',import.meta.url).href;
-    progress(id,{phase:'prepare',status:'loading',model});
+    progress(id,{phase:'prepare',status:'session',model,backend});
     try {
       recognizer=await pipeline('automatic-speech-recognition',spec.id,{
-        revision:spec.revision,device:'webgpu',dtype:spec.dtype,local_files_only:true,
+        revision:spec.revision,device:backend,dtype:spec.dtype,local_files_only:true,
+        session_options:{executionMode:'sequential',enableMemPattern:false,enableCpuMemArena:false},
         progress_callback:p=>progress(id,{phase:'prepare',...p}),
       });
     } catch(error) {
-      throw new Error('WebGPUでモデルを開けませんでした。軽いモデルで試せます。詳細: '+error.message);
+      throw Object.assign(new Error((backend==='wasm'?'CPU':'WebGPU')+'でモデルを開けませんでした。Whisper Baseで試せます。詳細: '+error.message),{code:'ASR_SESSION'});
     }
-    active=model;
-    return {model,bytes:spec.bytes,cached:!missing.length};
+    active=model;activeBackend=backend;
+    return {model,backend,bytes:spec.bytes,cached:!missing.length};
   }
   if(action==='infer') {
     if(!recognizer) throw new Error('先にモデルを準備してください。');
@@ -101,13 +109,14 @@ const transcribe = async (data, id) => {
     const start=Number.isFinite(options?.start)?Number(options.start):0;
     const secs=pcm.length/16000;
     const mark=performance.now();
+    progress(id,{phase:'inference',status:'start',model:active,backend:activeBackend,audioSeconds:secs,pass:options?.pass});
     const settings={language:'ja',task:'transcribe',condition_on_prev_tokens:false,no_repeat_ngram_size:0,do_sample:false,max_new_tokens:Math.min(196,Math.max(18,Math.ceil(secs*15)))};
-    let result, mode='word';
-    try {result=await recognizer(pcm,{...settings,return_timestamps:'word'});}
+    let result, mode=options?.lightTimings?'segment':'word';
+    try {result=await recognizer(pcm,{...settings,return_timestamps:mode==='segment'?true:'word'});}
     catch (error) {
       // Some exports do not expose attention-based token alignment. Preserve
       // the text with segment timings, rather than inventing word times.
-      if(!/attention|alignment|timestamp/i.test(String(error?.message||error))) throw error;
+      if(mode==='segment'||!/attention|alignment|timestamp/i.test(String(error?.message||error))) throw error;
       result=await recognizer(pcm,{...settings,return_timestamps:true});
       mode='segment';
     }
@@ -119,7 +128,8 @@ const transcribe = async (data, id) => {
       return {text:String(w.text||''),start:start+s,end:e===null?null:start+e,timed:mode==='word'&&e>s,p:0};
     }).filter(x=>x.text);
     if(!words.length&&text) words.push({text,start,end:null,timed:false,p:0});
-    return {text,words,elapsedMs:performance.now()-mark,audioSeconds:secs,timestampMode:mode,model:active};
+    progress(id,{phase:'inference',status:'done',model:active,backend:activeBackend,audioSeconds:secs,pass:options?.pass});
+    return {text,words,elapsedMs:performance.now()-mark,audioSeconds:secs,timestampMode:mode,model:active,backend:activeBackend};
   }
   throw new Error('文字起こし操作を認識できませんでした。');
 };

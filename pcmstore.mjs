@@ -8,5 +8,5 @@ export function pcmStore(){
    const id=++seq;p.set(id,{ok,no});worker.postMessage({id,op,...extra},transfer);
   });
  }
- return {open:(dir,bytes)=>request('open',{dir,bytes}),write:(position,buffer)=>request('write',{position,buffer},[buffer]),close:async()=>{try{await request('close');}finally{worker.terminate();}},abort:()=>worker.terminate()};
+ return {open:(dir,bytes,name)=>request('open',{dir,bytes,name}),write:(position,buffer)=>request('write',{position,buffer},[buffer]),close:async()=>{try{await request('close');}finally{worker.terminate();}},abort:()=>worker.terminate()};
 }

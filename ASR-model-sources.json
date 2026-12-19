@@ -86,5 +86,49 @@
         "publishedSha256": "015a4fbc0b9a2d6f2e54897499404e35ac8b8f3444fcfe9cc409070707130617"
       }
     ]
+  },
+  "base": {
+    "id": "Xenova/whisper-base",
+    "revision": "64da57285918e20ea79ea5c88eed7197933abaa8",
+    "totalDownloadBytes": 145161060,
+    "files": [
+      {
+        "path": "config.json",
+        "bytes": 2248,
+        "url": "https://huggingface.co/Xenova/whisper-base/resolve/64da57285918e20ea79ea5c88eed7197933abaa8/config.json"
+      },
+      {
+        "path": "generation_config.json",
+        "bytes": 3776,
+        "url": "https://huggingface.co/Xenova/whisper-base/resolve/64da57285918e20ea79ea5c88eed7197933abaa8/generation_config.json"
+      },
+      {
+        "path": "preprocessor_config.json",
+        "bytes": 339,
+        "url": "https://huggingface.co/Xenova/whisper-base/resolve/64da57285918e20ea79ea5c88eed7197933abaa8/preprocessor_config.json"
+      },
+      {
+        "path": "tokenizer.json",
+        "bytes": 2480466,
+        "url": "https://huggingface.co/Xenova/whisper-base/resolve/64da57285918e20ea79ea5c88eed7197933abaa8/tokenizer.json"
+      },
+      {
+        "path": "tokenizer_config.json",
+        "bytes": 282683,
+        "url": "https://huggingface.co/Xenova/whisper-base/resolve/64da57285918e20ea79ea5c88eed7197933abaa8/tokenizer_config.json"
+      },
+      {
+        "path": "onnx/encoder_model_q4.onnx",
+        "bytes": 18749674,
+        "url": "https://huggingface.co/Xenova/whisper-base/resolve/64da57285918e20ea79ea5c88eed7197933abaa8/onnx/encoder_model_q4.onnx",
+        "publishedSha256": "dc0cb2885dc2bc570dc8de8d00987cd20314e5773f3baf968b3219810142d886"
+      },
+      {
+        "path": "onnx/decoder_model_merged_q4.onnx",
+        "bytes": 123641874,
+        "url": "https://huggingface.co/Xenova/whisper-base/resolve/64da57285918e20ea79ea5c88eed7197933abaa8/onnx/decoder_model_merged_q4.onnx",
+        "publishedSha256": "a68dcdbb6551967030dcbdcef400d6e62b1624234c2e606f75d1d2878aef5def"
+      }
+    ]
   }
 }

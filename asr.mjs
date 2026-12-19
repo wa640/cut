@@ -39,7 +39,8 @@ export function createASR({onProgress=()=>{}}={}) {
     init:(options={})=>call({action:'init',options}),
     infer:(input,options={})=>{
       if(!(input instanceof Float32Array)) return Promise.reject(new TypeError('16 kHz mono Float32Array が必要です。'));
-      const pcm=input.slice();
+      const exclusive=options.transfer===true&&input.byteOffset===0&&input.byteLength===input.buffer.byteLength&&input.buffer instanceof ArrayBuffer;
+      const pcm=exclusive?input:input.slice();
       return call({action:'infer',pcm,options},[pcm.buffer]);
     },
     close(){

@@ -61,7 +61,7 @@ export async function decodeWindow(file,track,start,end,{signal}={}){
    const timestamp=Math.round((p.decodeStartSeconds ?? p.startSeconds)*1e6);
    map.set(timestamp,p.startSeconds);
    decoder.decode(new EncodedAudioChunk({type:'key',timestamp,duration:Math.round(p.durationSeconds*1e6),data}));
-   if(decoder.decodeQueueSize>24)await new Promise(resolve=>{const done=()=>{clearTimeout(timer);resolve();};const timer=setTimeout(done,25);decoder.addEventListener('dequeue',done,{once:true});});
+   if(decoder.decodeQueueSize>8)await new Promise(resolve=>{const done=()=>{clearTimeout(timer);resolve();};const timer=setTimeout(done,25);decoder.addEventListener('dequeue',done,{once:true});});
   }
   await decoder.flush();aborted(signal);if(failure)throw failure;
   return out;
@@ -96,4 +96,23 @@ export function voiceGroups(rms,floor){
   else out.push({start:a,end:b,live:.02,cross:false});
  }
  return out.filter(g=>g.live>=.085);
+}
+
+// Same averaging used by the old 48 kHz ASR path, but store only mono samples.
+export function mono16(stereo,frames=Math.floor(stereo.length/6)){
+ const out=new Int16Array(frames);
+ for(let i=0;i<frames;i++){
+  let sum=0;for(let j=0;j<6;j++)sum+=stereo[i*6+j]??0;
+  out[i]=Math.round(sum/6);
+ }
+ return out;
+}
+export async function readMono16(pcm,a,b,pad=0){
+ const start=Math.max(0,Math.round(a*16000)),end=Math.max(start,Math.round(b*16000)),padding=Math.round(pad*16000);
+ if(end-start+padding*2>30*16000)throw Error('文字起こしの区間が長すぎます。');
+ const raw=new Int16Array(await pcm.slice(start*2,end*2).arrayBuffer());
+ if(raw.length!==end-start)throw Error('保存された音声が短すぎます。');
+ const x=new Float32Array(raw.length+padding*2);
+ for(let i=0;i<raw.length;i++)x[i+padding]=raw[i]/32768;
+ return x;
 }

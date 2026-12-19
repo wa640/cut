@@ -31,5 +31,6 @@
   "./vendor-detector/stage12-python.zip",
   "./vendor-detector/Janome-0.5.0-py2.py3-none-any.whl",
   "./remux.mjs",
-  "./audio-export.mjs"
+  "./audio-export.mjs",
+  "./diagnostic.mjs"
 ]

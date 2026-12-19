@@ -1,11 +1,34 @@
 import {inspectMov} from './mov.mjs';
-import {inspectAudio,decodeWindow,waveform,signal16} from './audio.mjs';
+import {inspectAudio,decodeWindow,waveform,mono16,readMono16} from './audio.mjs';
 import {read,save,fingerprint,localFolder,writer} from './persistence.mjs';
 import {pcmStore} from './pcmstore.mjs';
+import {createJournal} from './diagnostic.mjs';
 
 const $=id=>document.getElementById(id);
-const nodes=Object.fromEntries(['cap','file','current','preview','model','modelType','transcribe','cancel','job','progress','find','full','fullText','suggestions','lines','from','to','cut','undo','cuts','export','share','download','offline'].map(id=>[id,$(id)]));
+const nodes=Object.fromEntries(['cap','file','current','preview','model','modelType','transcribe','cancel','job','progress','find','full','fullText','suggestions','lines','from','to','cut','undo','cuts','export','share','download','offline','measure','measurement','interrupted','previewLoad','backend'].map(id=>[id,$(id)]));
 let input=null, key='', info=null, df=null, state=null, active=null, playback=null, output=null, downloadable=null, undo=[], offlineReady=false;
+const journal=createJournal();
+try{const old=localStorage.getItem('silencecut-ipad-backend-v3');if(['webgpu','wasm'].includes(old))nodes.backend.value=old;else if(!navigator.gpu)nodes.backend.value='wasm';}catch{}
+const backendLabel=b=>b==='wasm'?'CPU（WASM）':'GPU（WebGPU）';
+const modelBytes={base:145200000,small:302134610,kotoba:537587006};
+const sizeText=n=>!Number.isFinite(n)?'不明':n>=1e9?(n/1e9).toFixed(2)+' GB':(n/1e6).toFixed(2)+' MB';
+const videoMeta=()=>({name:input?.name,size:input?.size,duration:info?.durationSeconds});
+function showInterrupted(entry){
+ if(!entry)return;
+ const {video,phase,events}=entry,e=events.at(-1);
+ nodes.interrupted.hidden=false;
+ nodes.interrupted.textContent='前回は「'+(phase||'開始処理')+'」の途中で止まりました。原因は未確定です。'+
+  (video.name?' 同じ動画を選び直してください：'+video.name+' ／ '+sizeText(video.size)+' ／ '+(video.duration==null?'長さ不明':fmt(video.duration))+'。':'')+
+  (e?.chunk?' 区間 '+e.chunk+(e.totalChunks?'／'+e.totalChunks:'')+'。':'')+
+  (e?.estimatedBytes==null?'':' その段階の目安：'+sizeText(e.estimatedBytes)+'。')+
+  (e?.detail?' '+e.detail:'')+' 実際のSafari・GPUメモリ量は測れません。';
+}
+showInterrupted(journal.interrupted());
+async function logTask(signal,work){
+ if(!journal.begin(videoMeta())){nodes.interrupted.hidden=false;nodes.interrupted.textContent='このSafariでは中断の記録を保存できません。';}
+ try{await work();journal.finish('done');nodes.interrupted.hidden=true;}
+ catch(e){journal.finish(signal.aborted?'cancelled':'error',msg(e));throw e;}
+}
 function note(s){nodes.job.textContent=s;}
 function progress(p){nodes.progress.hidden=false;nodes.progress.value=Math.max(0,Math.min(1,p));}
 function frame(v){return Math.round(v*(info?.fps||30));}
@@ -20,7 +43,8 @@ function supported(){
  const ok=isSecureContext&&!!navigator.storage?.getDirectory;
  nodes.cap.textContent=!isSecureContext?'HTTPSで開いてください。ZIP内のHTMLを直接開く方法は使えません。':
   !navigator.storage?.getDirectory?'このブラウザでは端末内のファイル保存が使えません。iPadOS 26以降の普通のSafariタブで試してください。':
-  navigator.gpu&&typeof AudioDecoder==='function'?'端末内処理に必要な機能が見つかりました。':'WebGPUか音声を開く機能が見つかりません。文字起こしはiPadOS 26以降のSafariで試してください。';
+  typeof AudioDecoder!=='function'?'音声を開く機能が見つかりません。iPadOS 26以降のSafariで開いてください。':
+  navigator.gpu?'処理方法を選べます。GPUで落ちる場合はCPUを試してください。':'このブラウザではGPUの機能が見つかりません。CPUで試せます。';
  return ok;
 }
 supported();
@@ -38,13 +62,15 @@ async function setupOffline(){
 }
 void setupOffline();
 function refresh(){
- const busy=!!active;nodes.file.disabled=busy;nodes.modelType.disabled=busy||!!state?.model;nodes.model.disabled=busy||!navigator.gpu||!isSecureContext;
- nodes.transcribe.disabled=busy||!info||!navigator.gpu||typeof AudioDecoder!=='function';
+ const busy=!!active;nodes.file.disabled=busy;nodes.modelType.disabled=busy;nodes.model.disabled=busy||!isSecureContext;nodes.backend.disabled=busy;
+ nodes.transcribe.disabled=nodes.measure.disabled=busy||!info||(nodes.backend.value==='webgpu'&&!navigator.gpu)||typeof AudioDecoder!=='function';
+ nodes.previewLoad.disabled=busy||!input;
  nodes.find.disabled=busy||!state?.groups?.length;nodes.export.disabled=busy||!info||!state?.cuts?.length;
  nodes.cut.disabled=busy||!info;nodes.undo.disabled=busy||!undo.length;nodes.cancel.disabled=!busy;
  nodes.share.disabled=busy||!output||typeof navigator.share!=='function';
 }
 refresh();
+nodes.backend.onchange=()=>{try{localStorage.setItem('silencecut-ipad-backend-v3',nodes.backend.value)}catch{}refresh();};
 async function task(f){
  if(active)return;
  active=new AbortController();refresh();nodes.progress.hidden=true;
@@ -59,8 +85,18 @@ function element(tag,value){
 function button(text,fn){
  const b=element('button',text);b.type='button';b.onclick=fn;return b;
 }
+function releasePreview(){
+ nodes.preview.pause();nodes.preview.removeAttribute('src');nodes.preview.load();nodes.preview.hidden=true;
+ if(playback){URL.revokeObjectURL(playback);playback=null;}
+}
+function openPreview(){
+ if(!input||active)return false;
+ if(!playback){playback=URL.createObjectURL(input);nodes.preview.src=playback;nodes.preview.hidden=false;}
+ return true;
+}
+nodes.previewLoad.onclick=()=>{if(openPreview())void nodes.preview.play().catch(()=>{});};
 function peek(t){
- if(!input)return;
+ if(!openPreview())return;
  nodes.preview.currentTime=Math.max(0,t-.55);void nodes.preview.play().catch(()=>{});
  nodes.preview.scrollIntoView({block:'nearest',behavior:'smooth'});
 }
@@ -152,30 +188,36 @@ nodes.file.onchange=()=>void task(async signal=>{
  info=next;input=file;key=fingerprintKey;state=found?.version===1?found:initState();df=await localFolder(key);undo=[];
  if(state.model)nodes.modelType.value=state.model;
  await save('last',key);
- if(playback)URL.revokeObjectURL(playback);
- playback=URL.createObjectURL(file);nodes.preview.src=playback;nodes.preview.hidden=false;
+ releasePreview();nodes.measurement.hidden=true;
  output=null;if(downloadable)URL.revokeObjectURL(downloadable);
  nodes.download.hidden=true;
- nodes.current.textContent=file.name+' ／ '+fmt(info.durationSeconds)+(found?' ／ 続きの作業を復元':'');
+ nodes.current.textContent=file.name+' ／ '+sizeText(file.size)+' ／ '+fmt(info.durationSeconds)+(found?' ／ 続きの作業を復元':'');
  note(found?'続きから作業できます。':'元の動画は変更しません。');
  paint();
 });
-async function getAsr(){
+async function getAsr(model,backend=nodes.backend.value){
  return (await import('./asr.mjs')).createASR({onProgress:p=>{
+  if(p?.phase==='prepare'&&(p.status==='runtime'||p.status==='session')){
+   const phase=p.status==='runtime'?'文字起こしエンジンを開く '+backendLabel(backend):'モデル読込 '+backendLabel(backend);
+   journal.record(phase,{estimatedBytes:modelBytes[model],detail:'モデルの保存サイズの目安。GPU使用量ではありません。'});
+   note(phase+'…');
+  }
   const x=Number(p?.progress??p?.ratio);
   if(Number.isFinite(x))progress(x>1?x/100:x);
  }});
 }
-nodes.model.onclick=()=>void task(async signal=>{
- if(!supported()||!navigator.gpu)throw Error('SafariのWebGPUが使えません。iPadOS 26以降で開いてください。');
+nodes.model.onclick=()=>void task(async signal=>logTask(signal,async()=>{
+ if(!supported())throw Error('端末に保存できません。iPadOS 26以降のSafariで開いてください。');
  note('無料の文字起こしモデルを端末に保存しています…');
- const asr=await getAsr();const stop=()=>asr.close();signal.addEventListener('abort',stop,{once:true});
+ const model=nodes.modelType.value;releasePreview();
+ journal.record('モデルの取得と保存',{estimatedBytes:modelBytes[model],detail:'モデルの保存サイズの目安です。'});
+ const asr=await getAsr(model);const stop=()=>asr.close();signal.addEventListener('abort',stop,{once:true});
  try{
   try{await navigator.storage.persist?.();}catch{}
-  await asr.init({model:nodes.modelType.value,allowDownload:true});safeSignal();
+  await asr.init({model,allowDownload:true,prepareOnly:true});safeSignal();
   note('文字起こしモデルを準備しました。');
  }finally{signal.removeEventListener('abort',stop);asr.close();}
-});
+}));
 function median(a){const b=[...a].sort((x,y)=>x-y);return b.length?b[Math.floor(b.length*.5)]:0;}
 function analysis(){
  const ordered=[...state.rms].sort((a,b)=>a-b);
@@ -194,49 +236,99 @@ function rowsAt(packet,start,end){
  const text=String(packet?.text??'');
  return rows.length?rows:(text.trim()?[{text,start,end,timed:false,p:.33}]:[]);
 }
+const soundSize=6;
+function audioFolder(){return 'sc13-'+key.slice(0,32);}
 async function decodeToDisk(signal){
- if(state.decoded>=info.durationSeconds-.001)
-  return (await df.getFileHandle('voice.pcm')).getFile();
- note('動画から音声だけを読み出しています。');
+ // Legacy 48 kHz stereo is used only when searching for candidates or exporting.
+ const h=await df.getFileHandle('voice.pcm',{create:true});
+ if((await h.getFile()).size<Math.round(state.decoded*48000)*4)state.decoded=0;
+ if(state.decoded>=info.durationSeconds-.00001)return h.getFile();
+ note('候補探し・書き出し用の音声を準備しています。');
  const track=await inspectAudio(input,{signal}),pcm=pcmStore();
- await pcm.open('sc13-'+key.slice(0,32),Math.round(state.decoded*48000)*4);
  try{
+  await pcm.open(audioFolder(),Math.round(state.decoded*48000)*4);
   for(let a=state.decoded;a<info.durationSeconds-.00001;){
-   safeSignal();const b=Math.min(info.durationSeconds,a+15);
+   safeSignal();const b=Math.min(info.durationSeconds,a+soundSize);
    const buf=await decodeWindow(input,track,a,b,{signal});
-   const w=waveform(buf);
    await pcm.write(Math.round(a*48000)*4,buf.buffer);
-   state.rms.push(...w.rms);state.peaks.push(...w.peaks);state.decoded=b;a=b;
-   await store();progress(.24*b/info.durationSeconds);
+   state.decoded=b;a=b;await store();progress(.24*b/info.durationSeconds);
   }
  }finally{await pcm.close();}
- return (await df.getFileHandle('voice.pcm')).getFile();
+ return h.getFile();
 }
-nodes.transcribe.onclick=()=>void task(async signal=>{
+async function monoOnDisk(limit,signal){
+ const h=await df.getFileHandle('mono16.pcm',{create:true});
+ if(!(state.monoAt>0)||(await h.getFile()).size<Math.round(state.monoAt*16000)*2){
+  state.monoAt=0;state.rms=[];state.peaks=[];await store();
+ }
+ if(state.monoAt>=limit-.00001)return h.getFile();
+ journal.record('音声トラックの情報を読む',{estimatedBytes:48*1024**2,detail:'管理情報の読み込み上限。動画データは全体を読みません。'});
+ note('動画から音声だけを取り出しています。');
+ const track=await inspectAudio(input,{signal}),pcm=pcmStore();
+ try{
+  await pcm.open(audioFolder(),Math.round(state.monoAt*16000)*2,'mono16.pcm');
+  for(let a=state.monoAt;a<limit-.00001;){
+   safeSignal();const b=Math.min(limit,a+soundSize);
+   journal.record('音声の取り出し',{chunk:Math.floor(a/soundSize)+1,totalChunks:Math.ceil(limit/soundSize),estimatedBytes:3*1024**2,detail:'音声データ用の作業領域の目安。Safari全体の使用量ではありません。'});
+   const buf=await decodeWindow(input,track,a,b,{signal}),w=waveform(buf),mono=mono16(buf,Math.round(b*16000)-Math.round(a*16000));
+   await pcm.write(Math.round(a*16000)*2,mono.buffer);
+   state.rms.push(...w.rms);state.peaks.push(...w.peaks);state.monoAt=b;a=b;
+   await store();progress(.24*b/limit);
+  }
+ }finally{await pcm.close();}
+ return h.getFile();
+}
+async function transcribe(signal,measure=false){
  if(!input||!info)return;
- const model=state.model||nodes.modelType.value;
- let asr=null;
+ releasePreview();nodes.measurement.hidden=true;
+ const model=nodes.modelType.value,backend=nodes.backend.value;
+ if(backend==='wasm'&&model==='kotoba')throw Error('CPUでは「Whisper Base」または「Whisper Small」を選んでください。');
+ if(!measure&&state.model&&state.model!==model){
+  if(!window.confirm('別のモデルで文字起こしをやり直します。保存したカットは残りますが、前の文字起こしと未採用の候補を消します。続けますか？'))return;
+  Object.assign(state,{model:null,firstAt:0,secondAt:0,base:[],groups:[],secondary:[],suggestions:[],plan:null,detectInfo:null});
+  await store();paint();
+ }
+ const started=performance.now(),end=measure?Math.min(30,info.durationSeconds):info.durationSeconds;
+ let asr=null,firstSize=10;
  const stop=()=>asr?.close();
+ const closeAsr=async()=>{if(asr){await asr.close();asr=null;}};
  signal.addEventListener('abort',stop,{once:true});
  const launch=async()=>{
-  note('保存済みのモデルを開いています。');
-  asr=await getAsr();
-  await asr.init({model,allowDownload:false});safeSignal();
+  safeSignal();note('保存済みのモデルを開いています。');
+  journal.record('モデル読込 '+backendLabel(backend),{estimatedBytes:modelBytes[model],detail:'モデルの保存サイズの目安。GPU使用量ではありません。'});
+  asr=await getAsr(model,backend);await asr.init({model,backend,allowDownload:false});safeSignal();
  };
+ const recordRange=(phase,chunk,totalChunks,a,b)=>journal.record(phase+' '+backendLabel(backend),{chunk,totalChunks,estimatedBytes:Math.round((b-a)*16000*4),detail:'音声入力のサイズの目安。モデルやGPUは含みません。 '+fmt(a)+'〜'+fmt(b)});
  try{
-  if(state.firstAt<info.durationSeconds-.00001){await launch();state.model=model;await store();}
-  const pcm=await decodeToDisk(signal);
-  const firstSize=14.5;
-  for(let a=state.firstAt;a<info.durationSeconds-.00001;){
-   safeSignal();const b=Math.min(info.durationSeconds,a+firstSize);
-   note('1回目の文字起こし　'+fmt(a)+'／'+fmt(info.durationSeconds));
-   const packet=await asr.infer(await signal16(pcm,a,b),{start:a,pass:1});
-   state.base.push({start:a,end:b,text:String(packet.text||''),words:rowsAt(packet,a,b)});
-   state.firstAt=b;a=b;await store();progress(.24+.37*b/info.durationSeconds);
+  const pcm=await monoOnDisk(end,signal);
+  if(measure){
+   await launch();
+   let preview=[],k=0;
+   for(let a=0;a<end-.00001;){
+    const b=Math.min(end,a+firstSize);
+    recordRange('30秒テストの文字起こし',++k,Math.ceil(end/firstSize),a,b);
+    note('30秒テスト　'+fmt(b)+'まで');
+    const packet=await asr.infer(await readMono16(pcm,a,b),{start:a,pass:1,transfer:true});
+    safeSignal();preview.push(String(packet.text||''));a=b;progress(.24+.76*b/end);
+   }
+   await closeAsr();
+   const elapsed=((performance.now()-started)/1000).toFixed(1);
+   nodes.measurement.hidden=false;nodes.measurement.textContent='最初の'+fmt(end)+'のテスト結果：'+(preview.join(' ').trim()||'文字は検出されませんでした。');
+   note('30秒テスト完了：'+elapsed+'秒。'+backendLabel(backend)+'。音声準備とモデル読込を含みます。');return;
+  }
+  if(state.firstAt<end-.00001){await launch();state.model=model;await store();}
+  for(let a=state.firstAt;a<end-.00001;){
+   safeSignal();const b=Math.min(end,a+firstSize);
+   recordRange('1回目の文字起こし',state.base.length+1,state.base.length+Math.ceil((end-a)/firstSize),a,b);
+   note('1回目の文字起こし　'+fmt(a)+'／'+fmt(end));
+   const packet=await asr.infer(await readMono16(pcm,a,b),{start:a,pass:1,transfer:true});
+   safeSignal();state.base.push({start:a,end:b,text:String(packet.text||''),words:rowsAt(packet,a,b)});
+   state.firstAt=b;a=b;await store();progress(.24+.37*b/end);
   }
   if(!state.plan){
    // Release GPU and its tensors before preparing the Python worker.
-   asr?.close();asr=null;
+   await closeAsr();
+   journal.record('声のまとまりを調べる');
    note('声のまとまりを調べています。');
    const det=await import('./detect.mjs');
    state.plan=await det.planSpeech({analysis:analysis(),originalWords:state.base.flatMap(g=>g.words),signal});
@@ -247,12 +339,14 @@ nodes.transcribe.onclick=()=>void task(async signal=>{
   for(let k=state.secondAt;k<work.length;k++){
    safeSignal();
    const [i,j,s,z,a,b]=work[k],pad=.7;
+   recordRange('2回目の文字起こし',k+1,work.length,a,b);
    note('2回目の文字起こし　声のまとまり '+(k+1)+'／'+work.length);
-   const packet=await asr.infer(await signal16(pcm,a,b,pad),{start:a-pad,pass:2});
-   const words=rowsAt(packet,a-pad,b+pad);
+   const packet=await asr.infer(await readMono16(pcm,a,b,pad),{start:a-pad,pass:2,transfer:true});
+   safeSignal();const words=rowsAt(packet,a-pad,b+pad);
    state.secondary.push({i,j,s,z,text:String(packet.text||''),words});
    state.secondAt=k+1;await store();progress(.61+.39*state.secondAt/Math.max(1,work.length));
   }
+  await closeAsr();
   const offsets=[];
   for(const q of state.secondary){
    if(q.j!==0||q.z-q.s<=.25||q.z-q.s>=8)continue;
@@ -272,12 +366,14 @@ nodes.transcribe.onclick=()=>void task(async signal=>{
   state.groups=ready;state.detectInfo={voice,quiet,voiceThreshold:voice,quietThreshold:quiet,offset};
   await store();
   note('文字起こしが終わりました。「言い直し候補を探す」へ進めます。');paint();
- }finally{signal.removeEventListener('abort',stop);asr?.close();}
-});
+ }finally{signal.removeEventListener('abort',stop);await closeAsr();}
+}
+nodes.transcribe.onclick=()=>void task(signal=>logTask(signal,()=>transcribe(signal)));
+nodes.measure.onclick=()=>void task(signal=>logTask(signal,()=>transcribe(signal,true)));
 nodes.find.onclick=()=>void task(async signal=>{
  note('第12版の判定処理を端末内で実行しています…');progress(.25);
  const mod=await import('./detect.mjs');
- const a=analysis(),pcm=await (await df.getFileHandle('voice.pcm')).getFile();
+ releasePreview();const pcm=await decodeToDisk(signal),a=analysis();
  const {candidates}=await mod.detectCandidates({analysis:a,groups:state.groups,
    words:state.groups.flatMap(g=>g.second_words),originalWords:state.base.flatMap(g=>g.words),pcm,signal,info:state.detectInfo,
    onProgress:p=>{if(Number.isFinite(p?.fraction))progress(p.fraction);}});
@@ -289,6 +385,7 @@ nodes.find.onclick=()=>void task(async signal=>{
 });
 nodes.export.onclick=()=>void task(async signal=>{
  if(!input||!info||!state.cuts.length)return;
+ releasePreview();
  const merged=ranges(state.cuts.map(cutSeconds));
  const keep=[];let a=0;
  for(const [l,h] of merged){if(l>a+.0001)keep.push([a,Math.min(l,info.durationSeconds)]);a=Math.max(a,h);}
