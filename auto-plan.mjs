@@ -20,10 +20,10 @@ function wordsWithTimes(words,groups,duration){
   &&w.start>=0&&w.end>w.start+.009&&w.end<=duration+.25&&w.end-w.start<5)
   .sort((a,b)=>a.start-b.start||a.end-b.end);
 }
-export function buildAutoCuts({duration,rms=[],peaks=[],words=[],groups=[],candidates=[],fps=30,keepGap=.30}={}){
+export function buildAutoCuts({duration,rms=[],peaks=[],words=[],groups=[],candidates=[],fps=30,keepGap=.30,includeSilence=true}={}){
  if(!finite(duration)||duration<=.08)return [];
  fps=finite(fps)&&fps>0?fps:30;
- const smallest=Math.max(.065,1.15/fps),retained=bound(finite(keepGap)?keepGap:.30,0,3);
+ const smallest=Math.max(.065,1.15/fps);
  const timed=wordsWithTimes(words,groups,duration),out=[];
  const add=(start,end,label,level='review')=>{
   if(!finite(start)||!finite(end))return;
@@ -37,29 +37,7 @@ export function buildAutoCuts({duration,rms=[],peaks=[],words=[],groups=[],candi
   add(a,b,label,c.confidence==='high'||c.confidence==='certain'?'certain':'review');
  }
  const native=out.slice();
- const n=Math.min(rms.length,Math.ceil(duration/STEP));
- const valid=Array.from({length:n},(_,i)=>rms[i]).filter(finite).sort((a,b)=>a-b);
- if(valid.length>=3){
-  const floor=valid[Math.floor((valid.length-1)*.18)],hi=valid[Math.floor((valid.length-1)*.80)];
-  const threshold=bound(hi-floor>=10?Math.min(floor+8,hi-9):floor+4,-87,-44);
-  const peakMax=10**((threshold+12)/20);
-  let first=-1;
-  for(let i=0;i<=n;i++){
-   const q=i<n&&finite(rms[i])&&rms[i]<=threshold&&(!finite(peaks[i])||peaks[i]<=peakMax);
-   if(q){if(first<0)first=i;continue;}
-   if(first<0)continue;
-   const a=first*STEP,b=Math.min(duration,i*STEP);first=-1;
-   const head=a<=STEP/2,tail=b>=duration-STEP/2;
-   if(b-a<Math.max(.16,retained+smallest))continue;
-   const margin=Math.max(.04,retained/2);
-   const s=head?0:a+margin,e=tail?duration:b-margin;
-   if(e-s>=smallest){
-    const x=head?s:quietBoundary(rms,s,{min:s,max:Math.min(s+STEP,e),radius:STEP});
-    const y=tail?e:quietBoundary(rms,e,{min:Math.max(x,e-STEP),max:e,radius:STEP});
-    add(x,y,'無音','certain');
-   }
-  }
- }
+ if(includeSilence)out.push(...buildSilenceCuts({duration,rms,peaks,fps,keepGap}));
  const fillers=new Set(['えっと','えーっと','ええと','えーと','えと','えー','ええ','あのー','あのう','あの','あー','うーん','うー','んー','うん','そのー','まあ','まー','なんだろう','え']);
  const strong=new Set(['えっと','えーっと','ええと','えーと','あのー','あのう','うーん','んー','そのー']);
  const correction=new Set(['じゃなくて','じゃなくって','ではなくて','というか','っていうか','じゃなく']);
@@ -119,4 +97,39 @@ export function buildAutoCuts({duration,rms=[],peaks=[],words=[],groups=[],candi
   if(r.end<=pin||r.start>=pin+keep)return [r];
   return [{...r,end:Math.min(r.end,pin)},{...r,start:Math.max(r.start,pin+keep)}].filter(x=>x.end-x.start>=smallest);
  });
+}
+
+// No model, language files, text timestamps or PCM storage is required.
+export function buildSilenceCuts({duration,rms=[],peaks=[],fps=30,keepGap=.30}={}){
+ if(!finite(duration)||duration<=.08)return [];
+ fps=finite(fps)&&fps>0?fps:30;
+ const smallest=Math.max(.065,1.15/fps),retained=bound(finite(keepGap)?keepGap:.30,0,3),out=[];
+ const add=(start,end,label,level)=>out.push({start,end,label,level});
+ const n=Math.min(rms.length,Math.ceil(duration/STEP));
+ const valid=Array.from({length:n},(_,i)=>rms[i]).filter(finite).sort((a,b)=>a-b);
+ if(valid.length>=3){
+  const floor=valid[Math.floor((valid.length-1)*.18)],hi=valid[Math.floor((valid.length-1)*.80)];
+  const threshold=bound(hi-floor>=10?Math.min(floor+8,hi-9):floor+4,-87,-44);
+  const peakMax=10**((threshold+12)/20);
+  let first=-1;
+  for(let i=0;i<=n;i++){
+   const q=i<n&&finite(rms[i])&&rms[i]<=threshold&&(!finite(peaks[i])||peaks[i]<=peakMax);
+   if(q){if(first<0)first=i;continue;}
+   if(first<0)continue;
+   const a=first*STEP,b=Math.min(duration,i*STEP);first=-1;
+   const head=a<=STEP/2,tail=b>=duration-STEP/2;
+   if(b-a<Math.max(.16,retained+smallest))continue;
+   const margin=retained/2;
+   const s=head?0:a+margin,e=tail?duration:b-margin;
+   if(e-s>=smallest){
+    const x=head?s:quietBoundary(rms,s,{min:s,max:Math.min(s+STEP,e),radius:STEP});
+    const y=tail?e:quietBoundary(rms,e,{min:Math.max(x,e-STEP),max:e,radius:STEP});
+    add(x,y,'無音','certain');
+   }
+  }
+ }
+
+ // A muted input has no speech to distinguish; leave the clip intact.
+ if(out.some(q=>q.start<=1e-7&&q.end>=duration-1e-7))return [];
+ return out;
 }

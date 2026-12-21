@@ -42,5 +42,6 @@
   "./text-edit.css",
   "./audio-check.mjs",
   "./mov-compare.mjs",
-  "./mov-date.mjs"
+  "./mov-date.mjs",
+  "./auto-layers.mjs"
 ]

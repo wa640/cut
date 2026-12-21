@@ -1,7 +1,8 @@
 import {repairShortKeeps,makeQuietCheck,invertRanges,mergeKeeps,isShortKeep,expandKeep,shortKeepSummary} from './short-keeps.mjs';
 import {mountTextEdit} from './text-edit.mjs';
 import {createCutPreview} from './cut-preview.mjs';
-import {buildAutoCuts,quietBoundary} from './auto-plan.mjs';
+import {combineLayers,migrateLayers} from './auto-layers.mjs';
+import {buildAutoCuts,buildSilenceCuts,quietBoundary} from './auto-plan.mjs';
 import {transcriptTokens,subtractCuts,markTokens} from './edit-state.mjs';
 import {inspectMov} from './mov.mjs';
 import {inspectAudio,decodeWindow,waveform,mono16,readMono16} from './audio.mjs';
@@ -15,7 +16,8 @@ const $=id=>document.getElementById(id);
 const nodes=Object.fromEntries(['cap','file','current','preview','model','modelType','transcribe','cancel','job','progress','find','full','fullText','suggestions','lines','from','to','cut','undo','cuts','export','share','download','offline','measure','measurement','interrupted','previewLoad','backend','memory','audioCheck','extracted','audioStats','speechWarn','segmentBox','segmentCount','segments','redo','exportListen','exportAudio','exportAudioInfo'].map(id=>[id,$(id)]));
 let input=null, key='', info=null, df=null, state=null, active=null, playback=null, output=null, downloadable=null, undo=[], offlineReady=false;
 let rows=[],audioURL=null,exportAudioSeconds=0,redoStack=[],sharingOutput=null;
-const autoCut=$('autoCut'),autoSummary=$('autoSummary'),keepGap=$('keepGap'),redoEdit=$('redoEdit'),clearAuto=$('clearAuto'),remainingOnly=$('remainingOnly');
+const autoCut=$('autoCut'),autoSummary=$('autoSummary'),keepGap=$('keepGap'),redoEdit=$('redoEdit'),clearSpeech=$('clearSpeech'),clearSilence=$('clearSilence'),silenceCut=$('silenceCut'),remainingOnly=$('remainingOnly');
+let layerFrameGrid=null;
 const seamPanel=$('seamPanel'),seamVideo=$('seamVideo'),seamStatus=$('seamStatus');
 const keepRecordingDate=$('keepRecordingDate');
 const EXPORT_DATE_PREF='silencecut-keep-recording-date';
@@ -147,8 +149,8 @@ function refresh(){
  nodes.audioCheck.disabled=busy||!input||typeof AudioDecoder!=='function';
  nodes.redo.disabled=busy||!state?.base?.length;
  nodes.find.disabled=busy||!state?.groups?.length;nodes.export.disabled=busy||!info||!(state?.cuts?.length||state?.autoReady);
- autoCut.disabled=busy||!info||typeof AudioDecoder!=='function';keepGap.disabled=busy;
- redoEdit.disabled=busy||!state||!redoStack.length;clearAuto.disabled=busy||!state?.cuts?.some(q=>q[5]?.auto);
+ autoCut.disabled=silenceCut.disabled=busy||!info||typeof AudioDecoder!=='function';keepGap.disabled=busy;
+ redoEdit.disabled=busy||!state||!redoStack.length;clearSpeech.disabled=busy||!state?.autoLayers?.speech.length;clearSilence.disabled=busy||!state?.autoLayers?.silence.length;
  remainingOnly.disabled=busy||!currentTokens.length;nodes.cancel.hidden=!busy;
  nodes.cut.disabled=busy||!info;nodes.undo.disabled=busy||!undo.length;nodes.cancel.disabled=!busy;
  nodes.share.hidden=!output;nodes.share.disabled=busy||!output||sharingOutput===output;
@@ -199,7 +201,7 @@ function ranges(list){
 }
 function invalidateOutput(){clearOutput();}
 const cutRecord=(lo,hi,reason,meta)=>[frame(lo),Math.max(frame(lo)+1,frame(hi)),reason,lo,hi,meta];
-function historySnapshot(){return structuredClone({cuts:state.cuts,suggestions:state.suggestions,autoMarkers:state.autoMarkers??[],autoKeep:state.autoKeep??[],autoReady:!!state.autoReady});}
+function historySnapshot(){return structuredClone({cuts:state.cuts,suggestions:state.suggestions,autoMarkers:state.autoMarkers??[],autoKeep:state.autoKeep??[],autoReady:!!state.autoReady,autoLayers:state.autoLayers,autoRuns:state.autoRuns,keepGap:state.keepGap});}
 function rememberUndo(){
  if(!state)return;
  invalidateOutput();undo.push(historySnapshot());redoStack=[];
@@ -224,12 +226,12 @@ async function editWords(items,remove){
  if(!a.gap){
   const i=currentTokens.findIndex(t=>t.id===a.id);
   const prev=currentTokens.slice(0,i).findLast(t=>!t.gap);
-  l=quietBoundary(state.rms||[],l,{min:Math.min(l,prev?mid(prev):0),max:Math.max(l,mid(a)),radius:.15});
+  l=quietBoundary(audioLevels().rms,l,{min:Math.min(l,prev?mid(prev):0),max:Math.max(l,mid(a)),radius:.15});
  }
  if(!b.gap){
   const i=currentTokens.findIndex(t=>t.id===b.id);
   const next=currentTokens.slice(i+1).find(t=>!t.gap);
-  r=quietBoundary(state.rms||[],r,{min:Math.min(r,mid(b)),max:Math.max(r,next?mid(next):duration),radius:.15});
+  r=quietBoundary(audioLevels().rms,r,{min:Math.min(r,mid(b)),max:Math.max(r,next?mid(next):duration),radius:.15});
  }
  l=Math.max(0,l);r=Math.min(duration,r);
  if(r-l<.015){l=Math.max(0,a.start);r=Math.min(duration,b.end);}
@@ -245,10 +247,16 @@ async function editWords(items,remove){
  }
  await store();paint();note(remove?'選んだ範囲を削りました。':'選んだ範囲を戻しました。');
 }
-clearAuto.onclick=()=>void task(async()=>{
- rememberUndo();state.cuts=state.cuts.filter(q=>!q[5]?.auto);state.autoMarkers=[];state.autoKeep=[];await store();paint();
- note('自動カットを全部戻しました。手動のカットは残っています。');
-});
+async function resetLayer(layer,signal){
+ const next={...state.autoLayers,[layer]:[]};
+ const result=await combined(next,signal);
+ safeSignal();rememberUndo();
+ state.autoLayers=next;state.autoRuns={...state.autoRuns,[layer]:false};
+ saveLayerResult(result);await store();paint();
+ note((layer==='silence'?'無音カット':'言い直し・フィラーのカット')+'を全部戻しました。他のカットは残っています。');
+}
+clearSpeech.onclick=()=>void task(signal=>resetLayer('speech',signal));
+clearSilence.onclick=()=>void task(signal=>resetLayer('silence',signal));
 remainingOnly.onchange=()=>paintEditor();
 function paintEditor(){
  if(!state){editor.render([]);return;}
@@ -257,9 +265,10 @@ function paintEditor(){
  }
  currentTokens=markTokens(tokenCache,state.autoMarkers||[],state.cuts,cutSeconds);
  editor.render(currentTokens,{remainingOnly:remainingOnly.checked});
- const effective=state.cuts.filter(q=>q[5]?.auto),yellow=effective.filter(q=>q[5].level==='review').length;
+ const speech=state.cuts.filter(q=>q[5]?.layer==='speech'),yellow=speech.filter(q=>q[5].level==='review').length;
+ const silence=state.cuts.filter(q=>q[5]?.layer==='silence');
  autoSummary.hidden=!state.autoReady;
- autoSummary.textContent='自動カット '+effective.length+'区間（赤 '+(effective.length-yellow)+'・黄色 '+yellow+'）。黄色も削る状態です。';
+ autoSummary.textContent='無音：'+silence.length+'区間 ／ 言い直し・フィラー：'+speech.length+'区間（赤 '+(speech.length-yellow)+'・黄色 '+yellow+'）。黄色も削る状態です。';
 }
 async function addCut(a,b,reason){
  if(!info||!state||active)return;
@@ -287,7 +296,10 @@ function paint(){
   pane.append(element('span',lo.toFixed(3)+'〜'+hi.toFixed(3)+'秒　'+t));
   const row=element('div');row.className='row';
   row.append(button('前後を聴く',()=>peek(lo)),button('このカットを戻す',async()=>{
-   if(active)return;rememberUndo();state.cuts.splice(i,1);await store();paint();refresh();
+   if(active)return;
+   rememberUndo();state.cuts.splice(i,1);
+   if(q[5]?.auto)state.autoKeep=ranges([...(state.autoKeep||[]),[lo,hi]]);
+   await store();paint();refresh();
   }));
   pane.append(row);nodes.cuts.append(pane);
  }
@@ -335,7 +347,7 @@ nodes.file.onchange=()=>void task(async signal=>{
  if(!Number.isFinite(next.durationSeconds)||next.durationSeconds<=0)throw Error('動画の長さを確認できません。');
  const fingerprintKey=await fingerprint(file);
  const found=await read('p:'+fingerprintKey);
- info=next;input=file;key=fingerprintKey;state=found?.version===1?found:initState();df=await localFolder(key);undo=[];redoStack=[];remainingOnly.checked=false;keepGap.value=String(state.keepGap??.30);
+ info=next;input=file;key=fingerprintKey;state=found?.version===1?found:initState();migrateLayers(state);layerFrameGrid=null;df=await localFolder(key);undo=[];redoStack=[];remainingOnly.checked=false;keepGap.value=String(state.keepGap??.30);
  if(!recoveredSmall&&state.asrRevision===ASR_REVISION&&state.model&&(state.firstAt<info.durationSeconds||!state.groups?.length))nodes.modelType.value=state.model;
  await save('last',key);
  recovery.hidden=true;
@@ -603,30 +615,76 @@ nodes.redo.onclick=()=>void task(async signal=>{
  await store();paint();loadSegments(false);
  await logTask(signal,()=>transcribe(signal));
 });
+function audioLevels(){
+ const duration=info?.durationSeconds??Infinity;
+ if(state?.monoAt>=duration-.00001&&state.rms?.length>=Math.floor(duration/.02))return state;
+ return state?.volumeScan??state??{rms:[],peaks:[]};
+}
 function remainingAudio(){
- return makeQuietCheck(state.rms,state.peaks||[],{noAudio:!info.tracks?.some(t=>t.type==='soun')});
+ const {rms,peaks}=audioLevels();
+ return makeQuietCheck(rms,peaks||[],{noAudio:!info.tracks?.some(t=>t.type==='soun')});
 }
-function repairCutList(cuts,kept,duration){
- const desired=invertRanges(kept,duration),projected=[];
- for(const q of cuts){
-  const [a,b]=cutSeconds(q);
-  for(const [l,r] of desired){
-   if(l>=b)break;if(r<=a)continue;
-   const x=Math.max(a,l),y=Math.min(b,r);
-   if(y-x>1e-7)projected.push(x===a&&y===b?q:cutRecord(x,y,q[2],q[5]));
+async function scanVolume(signal){
+ const duration=info.durationSeconds,existing=audioLevels();
+ if(existing.rms?.length>=Math.floor(duration/.02)&&
+    (existing===state?state.monoAt>=duration-.00001:existing.duration===duration))return existing;
+ if(!info.tracks?.some(t=>t.type==='soun'))return {rms:[],peaks:[]};
+ const track=await inspectAudio(input,{signal}),rms=[],peaks=[],step=12;
+ for(let a=0;a<duration-.000001;a+=step){
+  safeSignal();const b=Math.min(duration,a+step);
+  const levels=waveform(await decodeWindow(input,track,a,b,{signal}));
+  rms.push(...levels.rms);peaks.push(...levels.peaks);
+  progress(.91*b/duration);
+ }
+ state.volumeScan={duration,rms,peaks};
+ return state.volumeScan;
+}
+async function combined(layers,signal,skipRepair=false){
+ const duration=info.durationSeconds;
+ const manual=state.cuts.filter(q=>!q[5]?.auto);
+ if(!skipRepair&&!layerFrameGrid&&(layers.speech.length||layers.silence.length)){
+  try{layerFrameGrid=await (await import('./remux.mjs')).exportFrameGrid(input,{signal});}
+  catch(e){
+   if(signal.aborted||e?.name==='AbortError')throw e;
+   const fps=info.fps||30,count=Math.ceil(duration*fps);
+   if(count<2_000_000)layerFrameGrid=Float64Array.from({length:count+1},(_,i)=>Math.min(duration,i/fps));
   }
  }
- const uncovered=invertRanges(projected.map(cutSeconds),duration);
- let k=0;
- for(const [l,r] of desired){
-  while(k<uncovered.length&&uncovered[k][1]<=l)k++;
-  for(let j=k;j<uncovered.length&&uncovered[j][0]<r;j++){
-   const x=Math.max(l,uncovered[j][0]),y=Math.min(r,uncovered[j][1]);
-   if(y-x>1e-7)projected.push(cutRecord(x,y,'短い無音',{auto:true,level:'certain'}));
-  }
- }
- return projected.sort((a,b)=>cutSeconds(a)[0]-cutSeconds(b)[0]);
+ const overrides=[...(state.autoKeep||[]),...(state.suggestions||[]).filter(q=>q.done==='keep').map(q=>[seconds(q.a),seconds(q.b)])];
+ const result=combineLayers({manual,layers,overrides,duration,grid:skipRepair?null:layerFrameGrid,
+  isQuiet:remainingAudio(),decode:cutSeconds,encode:cutRecord});
+ return result;
 }
+function saveLayerResult(result){
+ state.cuts=result.cuts;state.autoMarkers=result.markers;
+ state.autoReady=Object.values(state.autoRuns).some(Boolean);
+}
+async function applyLayer(layer,auto,signal,gap){
+ const duration=info.durationSeconds;
+ const entry=auto.filter(q=>Number.isFinite(q.start)&&Number.isFinite(q.end)&&q.start>=0&&q.end<=duration+.00001&&q.end-q.start>=.012)
+  .map(q=>cutRecord(q.start,Math.min(q.end,duration),q.label,{auto:true,layer,level:q.level,reason:q.reason}));
+ const next={...state.autoLayers,[layer]:entry};
+ const result=await combined(next,signal);
+ safeSignal();
+ const removed=ranges(result.cuts.map(cutSeconds)).reduce((n,[l,r])=>n+r-l,0);
+ if(removed>duration-.05&&removed>0)throw Error('ほぼ全体が削られる結果になったため、このカットは追加しませんでした。');
+ rememberUndo();
+ state.autoLayers=next;state.autoRuns={...state.autoRuns,[layer]:true};
+ if(gap!==undefined)state.keepGap=gap;
+ saveLayerResult(result);await store();paint();progress(1);
+ return result.events.length?' '+shortKeepSummary(result.events)+'。':'';
+}
+silenceCut.onclick=()=>void task(async signal=>{
+ if(!input||!info)return;
+ const gap=keepGap.valueAsNumber;
+ if(!Number.isFinite(gap)||gap<0||gap>3)throw Error('間を残す長さは0〜3秒で入力してください。');
+ if(!info.tracks?.some(t=>t.type==='soun')){note('元動画に音声がないので、映像を削らず残しました。');return;}
+ releasePreview();nodes.extracted.pause();note('音量だけを調べています。文字起こしはしません。');
+ const {rms,peaks}=await scanVolume(signal);
+ const auto=buildSilenceCuts({duration:info.durationSeconds,rms,peaks,fps:info.fps||30,keepGap:gap});
+ const result=await applyLayer('silence',auto,signal,gap);
+ note((auto.length?'無音カットを適用しました。「（間）」を押すと戻せます。':'短くできる無音は見つかりませんでした。')+result);
+});
 async function readyForAuto(signal){
  const model=nodes.modelType.value,mod=await import('./asr.mjs');
  if(await mod.cachedASR(model))return;
@@ -639,8 +697,6 @@ async function readyForAuto(signal){
 }
 autoCut.onclick=()=>void task(signal=>logTask(signal,async()=>{
  if(!input||!info)return;
- const gap=keepGap.valueAsNumber;
- if(!Number.isFinite(gap)||gap<0||gap>3)throw Error('間を残す長さは0〜3秒で入力してください。');
  const model=nodes.modelType.value;
  const done=state.asrRevision===ASR_REVISION&&state.model===model&&state.detectInfo&&state.base?.length&&state.firstAt>=info.durationSeconds-.001;
  if(!done){
@@ -648,7 +704,7 @@ autoCut.onclick=()=>void task(signal=>logTask(signal,async()=>{
   if(!await transcribe(signal))return;
  }else loadSegments(true);
  safeSignal();
- note('無音・フィラー・言い直し・重複を調べています…');
+ note('フィラー・言い直し・重複を調べています…');
  journal.record('自動カットの候補を調べる');
  let candidates=[],limited=false;
  if(state.groups?.length){
@@ -668,38 +724,9 @@ autoCut.onclick=()=>void task(signal=>logTask(signal,async()=>{
  const seen=new Map((state.suggestions||[]).filter(q=>q.done==='keep').map(q=>[q.id,q]));
  candidates=candidates.filter(q=>!seen.has(q.id)).map(q=>uncertain.some(r=>intersect(r,[q.a,q.b]))?{...q,confidence:'review'}:q);
  const auto=buildAutoCuts({duration:info.durationSeconds,rms:state.rms,peaks:state.peaks,words:state.base.flatMap(x=>x.words),
-   groups:state.groups,candidates,fps:info.fps||30,keepGap:gap});
- const duration=info.durationSeconds;
- let generated=auto.filter(q=>Number.isFinite(q.start)&&Number.isFinite(q.end)&&q.start>=0&&q.end<=duration+.00001&&q.end-q.start>=.012)
-  .map(q=>cutRecord(q.start,Math.min(q.end,duration),q.label,{auto:true,level:q.level}));
- const manual=state.cuts.filter(q=>!q[5]?.auto);
- const keepOverrides=ranges([...(state.autoKeep||[]),...[...seen.values()].map(q=>[seconds(q.a),seconds(q.b)])]);
- for(const [l,r] of keepOverrides)generated=subtractCuts(generated,l,r,cutSeconds,(x,y,q)=>cutRecord(x,y,q[2],q[5]));
- let all=[...manual,...generated].sort((a,b)=>cutSeconds(a)[0]-cutSeconds(b)[0]);
- let repair={events:[]};
- const originalKeep=invertRanges(all.map(cutSeconds),duration);
- if(originalKeep.length){
-  let grid;
-  try{grid=await (await import('./remux.mjs')).exportFrameGrid(input,{signal});}
-  catch(e){
-   if(signal.aborted||e?.name==='AbortError')throw e;
-   // Preserve the auto workflow for previews with non-exportable media.
-   const fps=info.fps||30,count=Math.ceil(duration*fps);
-   if(count<2_000_000)grid=Float64Array.from({length:count+1},(_,i)=>Math.min(duration,i/fps));
-  }
-  if(grid?.length>1){
-   repair=repairShortKeeps(originalKeep,grid,remainingAudio());
-   if(repair.events.length)all=repairCutList(all,repair.keep,duration);
-  }
- }
- safeSignal();
- const removed=ranges(all.map(cutSeconds)).reduce((n,[l,r])=>n+r-l,0);
- if(removed>duration-.05)throw Error('ほぼ全体が削られる結果になったため、自動カットを追加しませんでした。');
- rememberUndo();
- state.cuts=all;state.keepGap=gap;state.autoReady=true;
- state.autoMarkers=all.filter(q=>q[5]?.auto).map(q=>({start:q[3],end:q[4],label:q[2],level:q[5].level}));
- await store();paint();progress(1);
- note((limited?'詳しい候補検出を開けなかったため、音量と文字から分かる範囲で処理しました。':'自動カットを適用しました。')+'全文で削る・戻すを調整できます。'+(repair.events.length?' '+shortKeepSummary(repair.events)+'。':''));
+   groups:state.groups,candidates,fps:info.fps||30,includeSilence:false});
+ const result=await applyLayer('speech',auto,signal);
+ note((limited?'詳しい候補検出を開けなかったため、文字から分かる範囲で処理しました。':'言い直し・フィラーのカットを適用しました。')+'全文で削る・戻すを調整できます。'+result);
 }));
 nodes.find.onclick=()=>void task(async signal=>{
  note('第12版の判定処理を端末内で実行しています…');progress(.25);

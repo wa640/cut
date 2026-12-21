@@ -57,7 +57,10 @@ export function markTokens(source,markers,cuts,decode){
   for(let j=firstRelevant(textSpans,m.start);j<textSpans.length&&textSpans[j].start<m.end;j++){
    const t=textSpans[j];if(mid>=t.start&&mid<t.end){overlaps=true;break;}
   }
-  if(!overlaps)tokens.push({id:'g'+i,text:m.label==='無音'?'（間）':'（'+m.label.toString().slice(0,10)+'）',start:m.start,end:m.end,gap:true});
+  const pause=m.layer==='silence'||m.label==='無音'||m.label==='短い無音';
+  if(!overlaps||pause)tokens.push({id:'g'+i+':'+m.start+':'+m.end,text:pause?'（間）':'（'+m.label.toString().slice(0,10)+'）',
+    start:m.start,end:m.end,gap:true,pause});
+
  }
  const intervals=index(cuts.map(q=>{const [start,end]=decode(q);return {start,end,level:q[5]?.level};}).sort((a,b)=>a.start-b.start));
  return tokens.sort((a,b)=>a.start-b.start||a.end-b.end).map(t=>{
