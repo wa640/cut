@@ -4,7 +4,7 @@ self.onmessage=async ({data:d})=>{
   if(d.op==='open'){
    const root=await navigator.storage.getDirectory();
    const folder=await root.getDirectoryHandle(d.dir,{create:true});
-   const h=await folder.getFileHandle(d.name==='mono16.pcm'?'mono16.pcm':'voice.pcm',{create:true});
+   const h=await folder.getFileHandle(d.name==='mono16-v5.pcm'?'mono16-v5.pcm':d.name==='mono16.pcm'?'mono16.pcm':'voice.pcm',{create:true});
    sync=await h.createSyncAccessHandle();
    if(sync.getSize()<d.bytes)throw Error('保存していた音声が足りません。最初から読み直してください。');
    if(sync.getSize()>d.bytes)sync.truncate(d.bytes);

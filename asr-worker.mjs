@@ -7,6 +7,28 @@ let taskQueue=Promise.resolve();
 let cancel = new AbortController();
 const progress=(id,p)=>postMessage({id,progress:p});
 
+// Mark entire non-speech outputs, never erase text such as 「（音楽）を聴く」.
+export function isNonSpeechAnnotation(text){
+  let rest=String(text||'').normalize('NFKC').trim();
+  const before=rest;
+  rest=rest.replace(/[([]\s*(?:音楽|BGM|無音|環境音|効果音|拍手|雑音|music|silence|applause|noise)\s*[)\]]|【\s*(?:音楽|BGM|無音|環境音|効果音|拍手|雑音|music|silence|applause|noise)\s*】|[♪♫♬🎵🎶]/giu,'');
+  return rest!==before && /^[\s。.!！?？、,、…〜～-]*$/u.test(rest);
+}
+
+export function isDigitalSilence(pcm){
+  // The source is s16 PCM; only numerical zero / one quantization step qualifies.
+  for(const x of pcm) if(!Number.isFinite(x)||Math.abs(x)>1/32768)return false;
+  return true;
+}
+
+export function japaneseWhisperPrompt(c){
+  const prompt=[c?.decoder_start_token_id,c?.lang_to_id?.['<|ja|>'],c?.task_to_id?.transcribe];
+  if(c?.is_multilingual!==true||!prompt.every(x=>Number.isInteger(x)&&x>=0)||new Set(prompt).size!==3||prompt.includes(c.no_timestamps_token_id))
+    throw Object.assign(new Error('このモデルの日本語・文字起こし設定を確認できませんでした。'),{code:'ASR_JA_PROMPT'});
+  return prompt;
+}
+
+
 const transcribe = async (data, id) => {
   const {action,options}=data;
   if(action==='init'){
@@ -115,18 +137,30 @@ const transcribe = async (data, id) => {
     if(!(pcm instanceof Float32Array) || !pcm.length || pcm.length>480000) throw new Error('音声は16 kHz・30秒以下のまとまりで渡してください。');
     const start=Number.isFinite(options?.start)?Number(options.start):0;
     const secs=pcm.length/16000;
+    if(isDigitalSilence(pcm)){
+      progress(id,{phase:'inference',status:'skipped',reason:'digital-silence',model:active,backend:activeBackend,audioSeconds:secs,pass:options?.pass});
+      return {text:'',words:[],noActivity:true,annotationOnly:false,language:'ja',task:'transcribe',languagePromptVerified:false,elapsedMs:0,audioSeconds:secs,timestampMode:'none',tokenBudgetReached:false,generatedTokens:0,model:active,backend:activeBackend};
+    }
     const mark=performance.now();
     progress(id,{phase:'inference',status:'start',model:active,backend:activeBackend,audioSeconds:secs,pass:options?.pass});
-    const settings={language:'ja',task:'transcribe',condition_on_prev_tokens:false,use_cache:true,num_beams:1,num_return_sequences:1,no_repeat_ngram_size:0,do_sample:false,max_new_tokens:options?.memorySafe?Math.min(96,Math.max(32,Math.ceil(secs*12))):Math.min(196,Math.max(18,Math.ceil(secs*15)))};
+    const japanesePrompt=japaneseWhisperPrompt(recognizer.model.generation_config);
+    const settings={language:'ja',task:'transcribe',decoder_input_ids:japanesePrompt,condition_on_prev_tokens:false,use_cache:true,num_beams:1,num_return_sequences:1,no_repeat_ngram_size:0,do_sample:false,max_new_tokens:options?.memorySafe?Math.min(96,Math.max(32,Math.ceil(secs*12))):Math.min(196,Math.max(18,Math.ceil(secs*15)))};
     let tokenBudgetReached=false,generatedTokens=0;
     const run=async timestamps=>{
       let first=true,last=null;generatedTokens=0;
       const streamer={put(batch){
-        if(first){first=false;return;}
+        if(first){
+        first=false;
+        const prompt=(batch[0]||[]).map(Number);
+        if(prompt.length!==japanesePrompt.length||!japanesePrompt.every((id,i)=>id===prompt[i]))
+          throw Object.assign(new Error('実際の日本語・文字起こし設定が一致しませんでした。'),{code:'ASR_JA_PROMPT'});
+        return;
+      }
         const tokens=batch[0]||[];generatedTokens+=tokens.length;
         if(tokens.length)last=Number(tokens.at(-1));
       },end(){}};
       const output=await recognizer(pcm,{...settings,streamer,return_timestamps:timestamps});
+      if(first)throw Object.assign(new Error('実際の文字起こし設定を確認できませんでした。'),{code:'ASR_JA_PROMPT'});
       const eos=recognizer.model.generation_config?.eos_token_id??recognizer.model.config.eos_token_id;
       const stopIDs=Array.isArray(eos)?eos:[eos];
       tokenBudgetReached=generatedTokens>=settings.max_new_tokens&&!stopIDs.includes(last);
@@ -150,7 +184,7 @@ const transcribe = async (data, id) => {
     }).filter(x=>x.text);
     if(!words.length&&text) words.push({text,start,end:null,timed:false,p:0});
     progress(id,{phase:'inference',status:'done',model:active,backend:activeBackend,audioSeconds:secs,pass:options?.pass});
-    return {text,words,elapsedMs:performance.now()-mark,audioSeconds:secs,timestampMode:mode,tokenBudgetReached,generatedTokens,maxNewTokens:settings.max_new_tokens,model:active,backend:activeBackend};
+    return {text,words,annotationOnly:isNonSpeechAnnotation(text),language:'ja',task:'transcribe',languagePromptVerified:true,elapsedMs:performance.now()-mark,audioSeconds:secs,timestampMode:mode,tokenBudgetReached,generatedTokens,maxNewTokens:settings.max_new_tokens,model:active,backend:activeBackend};
   }
   throw new Error('文字起こし操作を認識できませんでした。');
 };

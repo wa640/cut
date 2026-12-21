@@ -24,6 +24,24 @@ export async function inspectAudio(file,options){
  if(!(t.channels>=1&&t.channels<=2))throw Error('この検証版の文字起こしは1〜2チャンネルのAACに対応しています。');
  return {...t,config};
 }
+// Ask WebCodecs for the native representation, not a cross-format conversion.
+export function nativeStereo(frame){
+ const n=frame.numberOfFrames,c=frame.numberOfChannels,format=frame.format;
+ if(!Number.isSafeInteger(n)||n<1||n>131072||c<1||c>2)throw Error('音声サンプルの並びを確認できません。');
+ const planar=format?.endsWith('-planar'),type=({f32:Float32Array,s32:Int32Array,s16:Int16Array,u8:Uint8Array})[format?.replace(/-planar$/,'')];
+ if(!type)throw Error('このSafariが返した音声サンプル形式には未対応です：'+format);
+ const read=i=>{const a=new type(planar?n:n*c);frame.copyTo(a,{planeIndex:i});return a;};
+ const raw=read(0),right=planar&&c===2?read(1):raw;
+ const a=new Float32Array(n), b=c===1?a:new Float32Array(n);
+ const norm=type===Float32Array?x=>x:type===Int32Array?x=>x/2147483648:type===Int16Array?x=>x/32768:x=>(x-128)/128;
+ for(let i=0;i<n;i++){
+  const v=norm(raw[planar?i:i*c]);
+  const w=c===1?v:norm(right[planar?i:i*c+1]);
+  if(!Number.isFinite(v)||!Number.isFinite(w))throw Error('読み出した音声データの値が不正です。');
+  a[i]=v;b[i]=w;
+ }
+ return [a,b];
+}
 export async function decodeWindow(file,track,start,end,{signal}={}){
  aborted(signal);
  const count=Math.max(0,Math.round((end-start)*RATE));
@@ -41,9 +59,7 @@ export async function decodeWindow(file,track,start,end,{signal}={}){
     const nominal=f.timestamp/1e6+track.startOffsetSeconds;
     const movieTime=map.get(f.timestamp) ?? nominal;
     const j0=Math.round((movieTime-start)*RATE);
-    const a=new Float32Array(f.numberOfFrames), b=f.numberOfChannels>1?new Float32Array(f.numberOfFrames):a;
-    f.copyTo(a,{planeIndex:0,format:'f32-planar'});
-    if(b!==a) f.copyTo(b,{planeIndex:1,format:'f32-planar'});
+    const [a,b]=nativeStereo(f);
     const frames=Math.round(f.numberOfFrames*RATE/f.sampleRate);
     for(let j=Math.max(0,-j0);j<Math.min(frames,count-j0);j++){
      const src=j*f.sampleRate/RATE,i=Math.floor(src),k=Math.min(a.length-1,i+1),p=src-i;

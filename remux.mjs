@@ -1,4 +1,5 @@
-/** Offline dependency-aware video sample-copy QuickTime remux. */
+/** Offline dependency-aware HEVC/H.264 + AAC packet-copy QuickTime remux. */
+import {aacDescription} from "./mov.mjs";
 const MAX_MOOV=48*1024*1024, MAX_FRAMES=2_000_000, MAX_TOP=10_000;
 const view=b=>new DataView(b.buffer,b.byteOffset,b.byteLength);
 const str=(b,o)=>String.fromCharCode(...b.subarray(o,o+4));
@@ -178,7 +179,7 @@ function videoFrames(b,t,movie){
   for(let i=1;i<len;i++)if(ordered[i]!==ordered[out-1])ordered[out++]=ordered[i];
   return {frames:ordered.subarray(0,out),frameCount,syncFrames:[...sync].sort((a,b)=>a-b)};
 }
-async function inspect(file,signal){
+async function inspect(file,signal,parseVideo=true){
   if(!file||!Number.isSafeInteger(file.size)||file.size<32)fail('MOVかMP4を選んでください。');
   const top=await tops(file,signal),moov=one(top,'moov'),ftyp=one(top,'ftyp');
   if(!top.some(x=>x.type==='mdat')||top.some(x=>['moof','mfra','sidx','styp'].includes(x.type)))fail('分割されたMOVには対応していません。');
@@ -193,7 +194,7 @@ async function inspect(file,signal){
   const tracks=atoms.filter(x=>x.type==='trak').map(x=>scanTrack(b,x,movie));
   const vids=tracks.filter(t=>t.handler==='vide');if(vids.length!==1)fail('映像トラックが1本の動画を選んでください。');
   if(tracks.filter(t=>t.handler==='soun').length>1)fail('音声トラックが複数ある動画には対応していません。');
-  const {frames,frameCount,syncFrames}=videoFrames(b,vids[0],movie);
+  const {frames,frameCount,syncFrames}=parseVideo?videoFrames(b,vids[0],movie):{};
   const brand=str(await load(file,ftyp.p+ftyp.h,ftyp.p+ftyp.h+4),0);
   return {top,moov,b,atoms,mvhd,movie,tracks,frames,frameCount,syncFrames,brand};
 }
@@ -246,8 +247,10 @@ function exactOne(t) {
 }
 function packetsFor(x,t){
   const {b}=x,ts=t.tables;
-  const sz=view(body(b,one(ts,'stsz'))),count=sz.getUint32(8),fixed=sz.getUint32(4);
-  if(!count||count>MAX_FRAMES||(!fixed&&sz.byteLength!==12+count*4))fail('映像サンプルサイズ表が不正です。');
+  const label=t.handler==='soun'?'音声':'映像';
+  const sz=view(body(b,one(ts,'stsz')));limits(sz.byteLength,12,label+'サンプル数');
+  const count=sz.getUint32(8),fixed=sz.getUint32(4);
+  if(!count||count>MAX_FRAMES||(!fixed&&sz.byteLength!==12+count*4))fail(label+'サンプルサイズ表が不正です。');
   const c64=one(ts,'co64',false), chunks=singleBoxTable(b,c64??one(ts,'stco'),c64?8:4);
   const sc=singleBoxTable(b,one(ts,'stsc'),12),st=table(b,one(ts,'stts'),'復号時刻');
   const ctbox=one(ts,'ctts',false),ct=ctbox?table(b,ctbox,'表示時刻'):null;
@@ -256,33 +259,33 @@ function packetsFor(x,t){
     if(!src)continue;
     for(let j=0;j<src.n;j++){
       const k=src.d.getUint32(8+8*j),v=sg?src.d.getInt32(12+8*j):src.d.getUint32(12+8*j);
-      if(!k||(!sg&&!v)||out.length+k>count)fail('映像の時刻表が不正です。');
+      if(!k||(!sg&&!v)||out.length+k>count)fail(label+'の時刻表が不正です。');
       for(let i=0;i<k;i++)out.push(v);
     }
-    if(out.length!==count)fail('映像の時刻表が不正です。');
+    if(out.length!==count)fail(label+'の時刻表が不正です。');
   }
   const sy=one(ts,'stss',false),sync=new Set();
   if(sy){const {d,n}=singleBoxTable(b,sy,4); for(let i=0;i<n;i++)sync.add(d.getUint32(8+i*4)-1);}
   const sdtp=one(ts,'sdtp',false), dep=sdtp?body(b,sdtp):null;
-  if(dep&&dep.length!==4+count)fail('映像の依存情報が不正です。');
-  if(sc.d.getUint32(8)!==1)fail('映像のチャンク表が不正です。');
+  if(dep&&dep.length!==4+count)fail(label+'の依存情報が不正です。');
+  if(sc.d.getUint32(8)!==1)fail(label+'のチャンク表が不正です。');
   const packets=[],mdat=x.top.filter(z=>z.type==='mdat');
   let j=0,dts=0;
   for(let k=1;k<=chunks.n;k++){
     while(j+1<sc.n&&sc.d.getUint32(8+(j+1)*12)<=k)j++;
     const q=8+j*12,n=sc.d.getUint32(q+4);
-    if(!n||sc.d.getUint32(q+8)!==1||packets.length+n>count)fail('映像のチャンク表が不正です。');
+    if(!n||sc.d.getUint32(q+8)!==1||packets.length+n>count)fail(label+'のチャンク表が不正です。');
     let offset=c64?number(chunks.d.getBigUint64(8+(k-1)*8)):chunks.d.getUint32(8+(k-1)*4);
     const span=mdat.find(z=>offset>=z.p+z.h&&offset<z.e);
-    if(!span)fail('映像サンプルが動画の外にあります。');
+    if(!span)fail(label+'サンプルが動画の外にあります。');
     for(let a=0;a<n;a++){
       const i=packets.length,size=fixed||sz.getUint32(12+4*i),duration=tim[i];
-      if(!size||offset+size>span.e)fail('映像サンプルが動画の外にあります。');
+      if(!size||offset+size>span.e)fail(label+'サンプルが動画の外にあります。');
       packets.push({i,offset,size,duration,dts,pts:dts+(comp[i]??0),sync:!sy||sync.has(i),dep:dep?.[4+i]??0});
       offset+=size;dts+=duration;
     }
   }
-  if(packets.length!==count||j!==sc.n-1)fail('映像のサンプル数が一致しません。');
+  if(packets.length!==count||j!==sc.n-1)fail(label+'のサンプル数が一致しません。');
   return packets;
 }
 function nalSpec(x,t){
@@ -403,7 +406,8 @@ async function plan(file,keepSeconds,signal){
 }
 export async function inspectRemuxPlan(file,keepSeconds,{signal}={}){
   const p=await plan(file,keepSeconds,signal);
-  return {keepSeconds:p.ranges,durationSeconds:p.ranges.reduce((s,[a,b])=>s+b-a,0),sourceVideoSamples:p.packetCount,outputVideoSamples:p.segments.reduce((s,x)=>s+x.refs.length,0),prerollSamples:p.prerollSamples,postrollSamples:p.postrollSamples,videoBytes:p.videoBytes,residual:p.residual};
+  const audio=audioPlan(p,signal);
+  return {sourceHasAudio:!!audio,audioBytes:audio?.bytes??0,keepSeconds:p.ranges,durationSeconds:p.ranges.reduce((s,[a,b])=>s+b-a,0),sourceVideoSamples:p.packetCount,outputVideoSamples:p.segments.reduce((s,x)=>s+x.refs.length,0),prerollSamples:p.prerollSamples,postrollSamples:p.postrollSamples,videoBytes:p.videoBytes,residual:p.residual};
 }
 
 function tableOut(type,width,rows,fn,version=0){
@@ -426,18 +430,103 @@ function patchedTrack(x,t,stbl,mediaLength,movieLength,edits,mediaScale){
   const media=box('mdia',join(md.map(z=>z.type==='mdhd'?ml:z.type==='minf'
     ?box('minf',join(boxes(b,mf.q,mf.e).map(k=>k.type==='stbl'?stbl:from(b,k))))
     :from(b,z))));
-  return box('trak',join([durationBox(b,t.tk,movieLength),makeEdts(edits,[]),media,...t.children.filter(z=>['udta'].includes(z.type)).map(z=>from(b,z))]));
+  const tk=durationBox(b,t.tk,movieLength);
+  if(t.handler==='soun'){
+    const h=head(tk,0,tk.length),d=view(tk);
+    const v=tk[h.q],volumeAt=h.q+(v===1?48:36);
+    limits(tk.length,volumeAt+2,'音声トラックの音量');
+    tk[h.q+3] |= 3; // enabled + in movie (retain original remaining flags).
+    d.setUint16(volumeAt,0x0100);
+  }
+  return box('trak',join([tk,makeEdts(edits,[]),media,...t.children.filter(z=>['udta'].includes(z.type)).map(z=>from(b,z))]));
 }
-function audioStsd(audio){
-  if(audio.stsd){const z=audio.stsd;const h=head(z,0,z.length);if(h.type!=='stsd'||h.e!==z.length)fail('録音の設定が不正です。');return z;}
-  const {description,channels,sampleRate}=audio;
-  if(!(description instanceof Uint8Array)||description.length<2||description.length>96||description[0]>>3!==2||![1,2].includes(channels)||sampleRate>65535)fail('AAC音声の設定が不正です。');
-  const desc=(tag,v)=>join([Uint8Array.of(tag,v.length),v]);
-  const cfg=desc(4,join([Uint8Array.of(0x40,0x15),new Uint8Array(11),desc(5,description)]));
-  const es=desc(3,join([Uint8Array.of(0,1,0),cfg,desc(6,Uint8Array.of(2))]));
-  const sample=new Uint8Array(28),d=view(sample);
-  d.setUint16(6,1);d.setUint16(16,channels);d.setUint16(18,16);d.setUint32(24,sampleRate*65536);
-  return box('stsd',join([Uint8Array.of(0,0,0,0,0,0,0,1),box('mp4a',join([sample,box('esds',join([new Uint8Array(4),es]))]))]));
+function aacPackets(x,t){
+  const stsd=one(t.tables,'stsd'),entries=boxes(x.b,stsd.q+8,stsd.e);
+  if(entries.length!==1||entries[0].type!=='mp4a'||one(t.tables,'ctts',false))
+    fail('この書き出しは、元のAAC-LC音声をコピーできるMOV・MP4に対応しています。無音のまま書き出すことはしません。');
+  const media=one(t.children,'mdia'),mi=one(boxes(x.b,media.q,media.e),'minf');
+  const smhd=one(boxes(x.b,mi.q,mi.e),'smhd');
+  limits(smhd.e-smhd.q,8,'音声メディア情報');
+  const fmt=aacDescription(x.b,entries[0]);
+  const packets=packetsFor(x,t);
+  const length=packets.at(-1).dts+packets.at(-1).duration;
+  return {stsd:from(x.b,stsd),packets,length,...fmt};
+}
+// Translate video frame-aligned keep intervals into the source audio timeline.
+// Copy every intersecting AAC packet, retaining both partial edge packets;
+// the audio edit list trims them without rounding each splice to 1024 frames.
+function planAudio(x,at,keepTicks,scale,signal){
+  const source=aacPackets(x,at),as=at.mc.scale;
+  let elapsed=0,sum=0,bytes=0;
+  const spans=at.edits.map(e=>{
+    const start=rescale(elapsed,x.movie.scale,scale);
+    elapsed+=e.duration;
+    return {start,end:rescale(elapsed,x.movie.scale,scale),media:e.media};
+  });
+  const edits=[],packets=[];
+  const gap=duration=>{
+    if(duration<=0)return;
+    const last=edits.at(-1);
+    if(last?.media===-1)last.duration+=duration;
+    else edits.push({duration,media:-1});
+  };
+  let n=0;
+  for(const [a,b] of keepTicks){
+    done(signal);
+    while(n<spans.length&&spans[n].end<=a)n++;
+    let pos=a;
+    for(let j=n;j<spans.length&&spans[j].start<b;j++){
+      const span=spans[j],l=Math.max(pos,span.start),h=Math.min(b,span.end);
+      if(l>=h)continue;
+      gap(l-pos);pos=h;
+      if(span.media<0){gap(h-l);continue;}
+      const lMedia=span.media+rescale(l-span.start,scale,as);
+      const wantedEnd=span.media+rescale(h-span.start,scale,as);
+      const hMedia=Math.min(source.length,wantedEnd);
+      if(lMedia>=hMedia){gap(h-l);continue;}
+      const ix=lower(source.packets,lMedia),prev=source.packets[ix-1];
+      const first=prev&&prev.dts+prev.duration>lMedia?ix-1:ix;
+      const end=lower(source.packets,hMedia);
+      if(end<=first)fail('残す範囲のAACパケットが見つかりません。');
+      const duration=wantedEnd===hMedia?h-l:Math.min(h-l,rescale(hMedia-lMedia,as,scale));
+      if(!duration){gap(h-l);continue;}
+      edits.push({duration,media:sum+lMedia-source.packets[first].dts});
+      for(let i=first;i<end;i++){
+        const p=source.packets[i];
+        if(packets.length>=MAX_FRAMES)fail('書き出しの音声サンプルが多すぎます。');
+        packets.push(p);sum+=p.duration;bytes+=p.size;
+      }
+      gap(h-l-duration);
+    }
+    gap(b-pos);
+  }
+  if(!packets.length)fail('残す範囲に元の音声パケットがありません。無音のまま書き出すことはしません。');
+  return {...source,packets,edits,bytes,length:sum,scale:as};
+}
+function audioPlan(p,signal){
+  const at=p.x.tracks.find(q=>q.handler==='soun');
+  if(!at)return null;
+  const media=p.t.edits[0].media;
+  return {at,...planAudio(p.x,at,p.segments.map(({p0,p1})=>[p0-media,p1-media]),p.t.mc.scale,signal)};
+}
+/** Re-open the actual finished file and validate the audio track and offsets. */
+export async function inspectExportAudio(file,{signal}={}){
+  const x=await inspect(file,signal,false);
+  const at=x.tracks.find(t=>t.handler==='soun');
+  if(!at)return {hasAudio:false,durationSeconds:0,samples:0};
+  const a=aacPackets(x,at),tk=body(x.b,at.tk),d=view(tk);
+  if((tk[3]&3)!==3||d.getUint16(tk[0]===1?48:36)!==0x0100||a.length!==at.mc.duration)
+    fail('書き出した音声トラックの設定が正しくありません。');
+  let visible=0;
+  for(const e of at.edits){
+    visible+=e.duration;
+    if(e.media>=0&&e.media+rescale(e.duration,x.movie.scale,at.mc.scale)>a.length+1)
+      fail('書き出した音声の編集時刻が正しくありません。');
+  }
+  if(visible!==x.movie.duration||visible!==clock(x.b,at.tk).duration)
+    fail('書き出した音声と映像の長さが一致しません。');
+  return {hasAudio:true,durationSeconds:visible/x.movie.scale,encodedSeconds:a.length/at.mc.scale,
+    samples:a.packets.length,channels:a.channels,sampleRate:a.sampleRate,mediaTimescale:at.mc.scale,edits:at.edits.length};
 }
 function rebuildTable(stsd,packets,isVideo){
   const chunks=[],sz=new Uint8Array(12+4*packets.length),d=view(sz);d.setUint32(8,packets.length);
@@ -454,13 +543,12 @@ function rebuildTable(stsd,packets,isVideo){
     tableOut('stsc',12,stsc,(d,o,[a,b])=>{two(d,o,[a,b]);d.setUint32(o+8,1);}),box('stsz',sz),
     tableOut('co64',8,chunks,(d,o,p)=>d.setBigUint64(o,BigInt(p.offset)))]));
 }
-export async function remuxMov(file,keepSeconds,writable,{audio,signal,onProgress=()=>{},allowPostroll=false}={}){
+export async function remuxMov(file,keepSeconds,writable,{signal,onProgress=()=>{},allowPostroll=false}={}){
   try{
-    const {x,t,segments,ranges,packetCount,postrollSamples,prerollSamples,videoBytes,residual}=await plan(file,keepSeconds,signal);
+    const p=await plan(file,keepSeconds,signal);
+    const {x,t,segments,ranges,packetCount,postrollSamples,prerollSamples,videoBytes,residual}=p;
     if(postrollSamples&&!allowPostroll)fail('この切り方には終点より後の映像フレームが必要です。書き出しを止めました。該当する終点：'+residual.filter(r=>r.postrollSamples).slice(0,8).map(r=>ranges[r.interval][1].toFixed(3)+'秒').join('、'));
-    const at=x.tracks.find(q=>q.handler==='soun');
-    if(at&&!audio)fail('音声をつなげられなかったので、動画を書き出しませんでした。');
-    if(audio&&!at)fail('元動画に音声がありません。');
+    const audio=audioPlan(p,signal);
     const ftyp=one(x.top,'ftyp'),brand=await load(file,ftyp.p,ftyp.e);
     const vp=[],ap=[],edits=[];
     // Prefer the video timescale for the movie when the source clock is coarse.
@@ -486,21 +574,10 @@ export async function remuxMov(file,keepSeconds,writable,{audio,signal,onProgres
     if(minComp<0){for(const p of vp)p.comp-=minComp;for(const e of edits)e.media-=minComp;vend-=minComp;}
     if(continuous)edits.splice(0,edits.length,{duration:visible,media:edits[0].media});
     if(vp.some(p=>p.comp<0||p.comp>0x7fffffff))fail('映像の表示時刻を安全に保存できません。');
-    let adur=0,aeditStart=0;
-    if(audio){
-      if(!Number.isInteger(audio.sampleRate)||audio.sampleRate<8000||audio.sampleRate>96000||!audio.packets?.length)fail('音声データが不正です。');
-      aeditStart=audio.mediaStart??0;
-      for(const p of audio.packets){
-        const size=p.data?.length??p.size;
-        if(!Number.isSafeInteger(size)||size<=0||size>4*1024*1024||!Number.isInteger(p.duration)||p.duration<=0||p.duration>0xffffffff||
-          (!p.data&&(!audio.file||!Number.isSafeInteger(p.offset)||p.offset<0||p.offset+size>audio.file.size)))fail('音声データが不正です。');
-        ap.push({...p,size,out:mo});mo+=size;adur+=p.duration;
-      }
-      if(!Number.isSafeInteger(aeditStart)||aeditStart<0||adur-aeditStart<rescale(visible,ms,audio.sampleRate)-1)fail('つなげた音声が映像より短いため書き出せません。');
-    }
+    if(audio)for(const p of audio.packets){ap.push({...p,out:mo});mo+=p.size;}
     const stsd=from(x.b,one(t.tables,'stsd'));
     const tracks=[patchedTrack(x,t,rebuildTable(stsd,vp,true),Math.max(vdts,vend),visible,edits,ms)];
-    if(at)tracks.push(patchedTrack(x,at,rebuildTable(audioStsd(audio),ap,false),adur,visible,[{duration:visible,media:aeditStart}],audio.sampleRate));
+    if(audio)tracks.push(patchedTrack(x,audio.at,rebuildTable(audio.stsd,ap,false),audio.length,visible,audio.edits,audio.scale));
     // Drop ancillary capture/timed metadata tracks so nothing outside the trim
     // enters mdat. Preserve the video sample description, including HEVC,
     // Dolby Vision and color, plus track matrix and optional HDR udta.
@@ -517,7 +594,7 @@ export async function remuxMov(file,keepSeconds,writable,{audio,signal,onProgres
         while(at<end){const next=Math.min(end,at+4*1024*1024);await write(await load(source,at,next));at=next;}
       }
     }
-    await savePackets(vp,file);if(audio)await savePackets(ap,audio.file);
+    await savePackets(vp,file);if(audio)await savePackets(ap,file);
     await write(moov);await writable.close();
     return {durationSeconds:visible/ms,keepSeconds:ranges,bytes:total,sourceVideoSamples:packetCount,outputVideoSamples:vp.length,prerollSamples,postrollSamples,videoBytes,residual};
   }catch(e){if(writable.abort)try{await writable.abort()}catch{}throw e;}

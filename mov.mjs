@@ -335,7 +335,7 @@ function descriptors(b,p,e){
   }
   return entries;
 }
-function aacDescription(b,entry){
+export function aacDescription(b,entry){
   const d=view(b);
   if(entry.e-entry.q<28)fail('AACの説明が見つかりません。');
   const v=d.getUint16(entry.q+8);
