@@ -1,6 +1,6 @@
 import {withWasmProbe} from './asr-probe.mjs';
 import { MODELS, MODEL_CACHE, modelURL } from './asr-models.mjs';
-let runtimePromise,runtimeMemoryPages;
+let runtimePromise,runtimeMemoryPages,compact;
 
 let active = null, activeBackend = null, recognizer = null;
 let taskQueue=Promise.resolve();
@@ -76,8 +76,8 @@ const transcribe = async (data, id) => {
     const spec=MODELS[model];
     if(!spec || !Object.hasOwn(MODELS,model)) throw new Error('文字起こしモデルの指定が不明です。');
     if(backend!=='webgpu'&&backend!=='wasm') throw new Error('文字起こし方式の指定が不明です。');
-    if(!prepareOnly&&backend==='wasm'&&spec.dtype.endsWith('f16')) throw new Error('このモデルはCPU版では開けません。Whisper BaseかSmallを選んでください。');
-    if(!prepareOnly&&recognizer&&active===model&&activeBackend===backend) return {model, bytes:spec.bytes, cached:true};
+    if(!prepareOnly&&backend==='wasm'&&spec.dtype?.endsWith('f16')) throw new Error('このモデルはCPU版では開けません。Whisper BaseかSmallを選んでください。');
+    if(!prepareOnly&&(recognizer||compact)&&active===model&&activeBackend===backend) return {model, bytes:spec.bytes, cached:true};
     if(!globalThis.caches) throw new Error('Safariでモデルを保存できません。プライベートブラウズではない画面で開いてください。');
     const keyset = new Map(Object.entries(spec.files).map(([f,n])=>[modelURL(spec,f),{file:f,size:n}]));
     const cache = await caches.open(MODEL_CACHE);
@@ -120,6 +120,18 @@ const transcribe = async (data, id) => {
     }
     if(prepareOnly) return {model,bytes:spec.bytes,cached:!missing.length,prepareOnly:true};
     if(!globalThis.isSecureContext) throw new Error('文字起こしはHTTPSで開いてください。');
+    if(model==='small'){
+      if(recognizer||compact)throw Error('別のモデルを開く前に処理を終了してください。');
+      runtimeMemoryPages=15000;
+      progress(id,{phase:'prepare',status:'runtime',model,backend:'wasm'});
+      const {openSmall}=await import('./small-cpu.mjs');
+      const file='ggml-small-q5_1.bin';
+      progress(id,{phase:'prepare',status:'session',model,backend:'wasm'});
+      compact=await openSmall(await cache.match(modelURL(spec,file)),spec.files[file],
+        wasmBytes=>progress(id,{phase:'memory',wasmBytes,jsHeapBytes:null}));
+      active=model;activeBackend='wasm';
+      return {model,backend:'wasm',bytes:spec.bytes,cached:!missing.length};
+    }
     if(backend==='webgpu'){
     if(!navigator.gpu) throw new Error('WebGPUがありません。iPadOS 26以降のSafariで開いてください。');
     const adapter = await navigator.gpu.requestAdapter();
@@ -130,7 +142,7 @@ const transcribe = async (data, id) => {
     }
     if (recognizer) throw Error('別のモデルを開く前に、文字起こしを終了してください。');
     progress(id,{phase:'prepare',status:'runtime',model,backend});
-    const pages=model==='small'?15000:65536; // 937.5 MiB WASM, not entire Safari process.
+    const pages=65536; // ONNX runtime for the other models.
     if(runtimeMemoryPages!==undefined&&runtimeMemoryPages!==pages)throw Error('別のモデルには新しい処理ワーカーが必要です。');
     runtimeMemoryPages=pages;
     globalThis.__silencecutMaxWasmPages=pages;
@@ -171,12 +183,13 @@ const transcribe = async (data, id) => {
   }
   if(action==='dispose'){
     const previous=recognizer;
+    compact?.dispose();compact=null;
     recognizer=null;active=null;activeBackend=null;
     await previous?.dispose();
     return {disposed:true};
   }
   if(action==='infer') {
-    if(!recognizer) throw new Error('先にモデルを準備してください。');
+    if(!recognizer&&!compact) throw new Error('先にモデルを準備してください。');
     const pcm=data.pcm;
     if(!(pcm instanceof Float32Array) || !pcm.length || pcm.length>480000) throw new Error('音声は16 kHz・30秒以下のまとまりで渡してください。');
     const start=Number.isFinite(options?.start)?Number(options.start):0;
@@ -187,8 +200,21 @@ const transcribe = async (data, id) => {
     }
     const mark=performance.now();
     progress(id,{phase:'inference',status:'start',model:active,backend:activeBackend,audioSeconds:secs,pass:options?.pass});
-    const japanesePrompt=japaneseWhisperPrompt(recognizer.model.generation_config);
     const speechSeconds=Number.isFinite(options?.speechSeconds)?Math.max(.1,Math.min(secs,options.speechSeconds)):secs;
+    if(compact){
+      const tokenLimit=speechTokenLimit(speechSeconds,true);
+      const result=compact.infer(pcm,tokenLimit,start);
+      const clean=collapseWhisperLoops(result.text);
+      const annotationOnly=isNonSpeechAnnotation(clean.text);
+      const words=clean.loops?(clean.text?[{text:clean.text,start,end:start+secs,timed:false,p:0}]:[]):result.words;
+      const ratio=await whisperCompression(clean.text);
+      const needsReview=clean.loops>0||ratio>2.4||(speechSeconds>=.5&&(!clean.text.trim()||annotationOnly));
+      progress(id,{phase:'inference',status:'done',model:active,backend:activeBackend,audioSeconds:secs,pass:options?.pass});
+      return {text:clean.text,words,annotationOnly,language:'ja',task:'transcribe',languagePromptVerified:true,
+        elapsedMs:performance.now()-mark,audioSeconds:secs,timestampMode:clean.loops?'none':'word',needsReview,
+        hallucinationTrimmed:!!clean.loops,compressionRatio:ratio,maxNewTokens:tokenLimit,model:active,backend:activeBackend};
+    }
+    const japanesePrompt=japaneseWhisperPrompt(recognizer.model.generation_config);
     const settings={language:'ja',task:'transcribe',decoder_input_ids:japanesePrompt,condition_on_prev_tokens:false,use_cache:true,num_beams:1,num_return_sequences:1,no_repeat_ngram_size:4,repetition_penalty:1.07,max_new_tokens:speechTokenLimit(speechSeconds,options?.memorySafe!==false)};
     let mode=options?.lightTimings?'segment':'word';
     const gc=recognizer.model.generation_config;
@@ -261,7 +287,7 @@ self.addEventListener('message',({data})=>{
     try {postMessage({id,value:await withWasmProbe(bytes=>progress(id,{phase:'memory',...bytes}),()=>transcribe(data,id))});}
     catch (e){
       const smallRun=runtimeMemoryPages===15000&&(data.action==='init'||data.action==='infer')&&e?.code!=='ASR_JA_PROMPT';
-      if(smallRun)postMessage({id,error:'SmallはWASMの上限（937.5 MiB）内で処理を続けられませんでした。Base＋CPUを選んでください。詳細：'+String(e?.message||e).slice(0,500),code:'ASR_SMALL_LIMIT'});
+      if(smallRun)postMessage({id,error:'Smallで処理を続けられませんでした（WASMの上限：937.5 MiB）。詳細：'+String(e?.message||e).slice(0,500),code:'ASR_SMALL_LIMIT'});
       else postMessage({id,error:e?.message||String(e),code:e?.code||''});
     }
   });

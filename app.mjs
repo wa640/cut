@@ -26,11 +26,21 @@ keepRecordingDate.onchange=()=>{try{localStorage.setItem(EXPORT_DATE_PREF,keepRe
 const seam=createCutPreview(seamVideo,{onStatus:text=>{seamStatus.textContent=text;}});
 function closeSeam(){seam.close();if(seamPanel.open)seamPanel.close();}
 $('closeSeam').onclick=closeSeam;seamPanel.addEventListener('close',()=>{if(!seamPanel.open)seam.close();});
-const editor=mountTextEdit($('touchText'),{onEdit:(items,remove)=>void task(()=>editWords(items,remove)),onPreview:playSeam});
+const whyDialog=$('whyDialog'),whyText=$('whyText');
+let whyWord=null;
+$('whyClose').onclick=()=>whyDialog.close();
+$('whyListen').onclick=()=>{const item=whyWord;whyDialog.close();if(item)playSeam(item);};
+const editor=mountTextEdit($('touchText'),{onEdit:(items,remove)=>void task(()=>editWords(items,remove)),onPreview:playSeam,
+ onHold(t){
+  if(!t.cut||t.level!=='review'){playSeam(t);return;}
+  whyWord=t;whyText.textContent=(t.reasons?.join('。')||'文字起こしや区切りの確かさが低い候補です。')+'。';
+  if(!whyDialog.open)whyDialog.showModal();
+ }});
+
 let currentTokens=[],baseTokenRows=null,tokenCache=[];
 
 function clearOutput(){
- closeSeam();
+ closeSeam();if(whyDialog.open)whyDialog.close();
  resetExportStatus();
  output=null;exportAudioSeconds=0;$('exportCompare').replaceChildren();
  nodes.exportAudio.pause();nodes.exportAudio.removeAttribute('src');nodes.exportAudio.load();
@@ -72,6 +82,12 @@ const recovery=$('recovery'),reselect=$('reselect');
 reselect.onclick=()=>nodes.file.click();
 const recoveredGPU=/GPU（WebGPU）/.test(priorJob?.phase??'');
 const recoveredSmall=priorJob?.events?.at(-1)?.detail?.includes('Whisper small');
+let resumeShown=false;
+function sameInterruptedFile(file,fingerprintKey,duration){
+ const old=priorJob?.video;
+ return recoveredSmall&&!resumeShown&&!!old&&(old.fingerprint?old.fingerprint===fingerprintKey:
+   old.name===file.name&&old.size===file.size&&Math.abs(duration-(old.duration??-1))<.02);
+}
 const backendNote=$('backendNote');
 function explainBackend(text){backendNote.textContent=text;backendNote.hidden=!text;}
 try{
@@ -84,9 +100,9 @@ if(!navigator.gpu||recoveredGPU||recoveredSmall)nodes.backend.value='wasm';
 if(recoveredSmall){nodes.modelType.value='base';explainBackend('Smallで処理中にページが止まったため、Base＋CPUを選びました。');}
 else if(recoveredGPU)explainBackend('前回はGPUで処理中にページが止まりました。続きから始めるとCPUで再開します。');
 const backendLabel=b=>b==='wasm'?'CPU（WASM）':'GPU（WebGPU）';
-const modelBytes={tiny:98514970,base:145200000,small:302134610,kotoba:537587006};
+const modelBytes={tiny:98514970,base:145200000,small:190085487,kotoba:537587006};
 const sizeText=n=>!Number.isFinite(n)?'不明':n>=1e9?(n/1e9).toFixed(2)+' GB':(n/1e6).toFixed(2)+' MB';
-const videoMeta=()=>({name:input?.name,size:input?.size,duration:info?.durationSeconds});
+const videoMeta=()=>({name:input?.name,size:input?.size,duration:info?.durationSeconds,fingerprint:key});
 function memoryText(e,history=[]){
  const mib=n=>(n/1048576).toFixed(1)+' MiB';
  const last=e?.wasmBytes==null?history.findLast(x=>x.wasmBytes!=null):null;
@@ -210,7 +226,7 @@ function rememberUndo(){
 async function fromHistory(older,newer){
  if(active||!state||!older.length)return;
  const entry=older.pop();newer.push(historySnapshot());
- invalidateOutput();Object.assign(state,entry);await store();paint();refresh();
+ invalidateOutput();Object.assign(state,entry);keepGap.value=String(state.keepGap??.30);await store();paint();refresh();
 }
 function playSeam(d){
  if(!input||!info||active||!d)return;
@@ -348,7 +364,15 @@ nodes.file.onchange=()=>void task(async signal=>{
  const fingerprintKey=await fingerprint(file);
  const found=await read('p:'+fingerprintKey);
  info=next;input=file;key=fingerprintKey;state=found?.version===1?found:initState();migrateLayers(state);layerFrameGrid=null;df=await localFolder(key);undo=[];redoStack=[];remainingOnly.checked=false;keepGap.value=String(state.keepGap??.30);
- if(!recoveredSmall&&state.asrRevision===ASR_REVISION&&state.model&&(state.firstAt<info.durationSeconds||!state.groups?.length))nodes.modelType.value=state.model;
+ const resumeBase=sameInterruptedFile(file,fingerprintKey,next.durationSeconds);
+ if(resumeBase){
+  resumeShown=true;
+  nodes.modelType.value='base';nodes.backend.value='wasm';
+  if(state.asrRevision===ASR_REVISION&&state.model==='small'&&(state.firstAt<next.durationSeconds||!state.groups?.length)){
+   state.model='base';state.asrOrigin='small';await store();
+  }
+  explainBackend('Smallでページが止まりました。「言い直し・フィラーをカット」で保存済みの続きからBase＋CPUで処理します。');
+ }else if(state.asrRevision===ASR_REVISION&&state.model&&(state.firstAt<info.durationSeconds||!state.groups?.length))nodes.modelType.value=state.model;
  await save('last',key);
  recovery.hidden=true;
  releasePreview();clearAudioCheck();nodes.measurement.hidden=true;loadSegments(true);
@@ -362,7 +386,7 @@ async function getAsr(model,backend=nodes.backend.value,report){
   if(report){report(p);return;}
   if(p?.phase==='prepare'&&(p.status==='runtime'||p.status==='session')){
    const phase=p.status==='runtime'?'文字起こしエンジンを開く '+backendLabel(backend):'モデル読込 '+backendLabel(backend);
-   journal.record(phase,{estimatedBytes:modelBytes[model],detail:'モデルの保存サイズの目安。GPU使用量ではありません。'});
+   journal.record(phase,{estimatedBytes:modelBytes[model],detail:'Whisper '+model+'。モデルの保存サイズの目安。'});
    note(phase+'…');
   }
   const x=Number(p?.progress??p?.ratio);
@@ -373,7 +397,7 @@ nodes.model.onclick=()=>void task(async signal=>logTask(signal,async()=>{
  if(!supported())throw Error('端末に保存できません。iPadOS 26以降のSafariで開いてください。');
  note('無料の文字起こしモデルを端末に保存しています…');
  const model=nodes.modelType.value;releasePreview();
- journal.record('モデルの取得と保存',{estimatedBytes:modelBytes[model],detail:'モデルの保存サイズの目安です。'});
+ journal.record('モデルの取得と保存',{estimatedBytes:modelBytes[model],detail:'Whisper '+model+'。モデルの保存サイズの目安です。'});
  const asr=await getAsr(model);const stop=()=>asr.close();signal.addEventListener('abort',stop,{once:true});
  try{
   try{await navigator.storage.persist?.();}catch{}
@@ -445,8 +469,12 @@ async function monoOnDisk(limit,signal){
 async function transcribe(signal,measure=false){
  if(!input||!info)return;
  releasePreview();nodes.extracted.pause();nodes.measurement.hidden=true;nodes.memory.hidden=true;
- const model=nodes.modelType.value;
- let backend=navigator.gpu?nodes.backend.value:'wasm',cpuFallback=false;
+ let model=nodes.modelType.value;
+ let backend=model==='small'?'wasm':navigator.gpu?nodes.backend.value:'wasm',cpuFallback=false,smallFallback=false;
+ if(model==='small'){
+  nodes.backend.value='wasm';
+  explainBackend('Small（省メモリ版）はCPUで実行します。止まった区間からBaseに切り替えます。');
+ }
  if(backend==='wasm'&&model==='kotoba')throw Error('CPUでは Whisper Tiny・Base・Small のいずれかを選んでください。');
  const started=performance.now(),end=measure?Math.min(30,info.durationSeconds):info.durationSeconds;
  let asr=null,capped=0,flagged=0,gate=[];
@@ -477,8 +505,9 @@ async function transcribe(signal,measure=false){
    nodes.memory.hidden=false;nodes.memory.textContent=memoryText(e)+' Safari全体・GPUの使用量ではありません。';
   };
   let timer;
-  const gpuTimeout=work=>backend==='webgpu'
-    ?Promise.race([work,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Object.assign(new Error('GPUの応答がありませんでした。'),{code:'GPU_TIMEOUT'})),120000);})]).finally(()=>clearTimeout(timer))
+  const withTimeout=work=>backend==='webgpu'||model==='small'
+    ?Promise.race([work,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Object.assign(new Error('文字起こし処理の応答がありませんでした。'),
+      {code:backend==='webgpu'?'GPU_TIMEOUT':'ASR_SMALL_TIMEOUT'})),model==='small'?240000:120000);})]).finally(()=>clearTimeout(timer))
     :work;
   try{
    record();note('保存済みのモデルを開いています。区間 '+chunk+'／'+totalChunks);
@@ -490,13 +519,28 @@ async function transcribe(signal,measure=false){
      stage=p.status==='runtime'?'文字起こしエンジンを開く':'モデル読込';record();
     }
    });
-   await gpuTimeout(asr.init({model,backend,allowDownload:false}));safeSignal();
+   await withTimeout(asr.init({model,backend,allowDownload:false}));safeSignal();
    stage=phase;record();
    note(phase+'　区間 '+chunk+'／'+totalChunks+'（'+fmt(a)+'〜'+fmt(b)+'）');
    const audio=await readMono16(pcm,a,b,pad);
-   const packet=await gpuTimeout(asr.infer(audio,{start:a-pad,pass,transfer:true,memorySafe:true,speechSeconds:voiced}));
+   const packet=await withTimeout(asr.infer(audio,{start:a-pad,pass,transfer:true,memorySafe:true,speechSeconds:voiced}));
    safeSignal();stage='モデルとメモリを解放';record();return packet;
   }catch(e){
+   if(!signal.aborted&&model==='small'&&['ASR_SMALL_LIMIT','ASR_SMALL_TIMEOUT','ASR_WORKER','ASR_SESSION'].includes(e.code)){
+    asr?.close();asr=null;await delay(250);safeSignal();
+    model='base';backend='wasm';smallFallback=true;
+    nodes.modelType.value='base';nodes.backend.value='wasm';
+    if(!measure&&state.asrRevision===ASR_REVISION&&state.model==='small'){
+     state.model='base';state.asrOrigin='small';await store();
+    }
+    explainBackend('Smallを続けられなかったため、止まった区間からBase＋CPUに切り替えます。');
+    try{await readyForAuto(signal,'base');}
+    catch(err){
+     if(signal.aborted)throw err;
+     throw Error('Baseを準備できませんでした。保存済みの区間は残っています。ネットにつないでBaseを準備して再開してください。詳細：'+msg(err));
+    }
+    return await one(pcm,{phase,chunk,totalChunks,a,b,voiced,pad,pass});
+   }
    if(signal.aborted||backend!=='webgpu'||model==='kotoba'||['MODEL_NEEDED','ASR_SMALL_LIMIT','ASR_JA_PROMPT','NotReadableError','QuotaExceededError','NotFoundError'].includes(e.code||e.name))throw e;
    // Release the failed GPU worker before starting a fresh CPU worker.
    asr?.close();asr=null;await delay(250);safeSignal();
@@ -539,7 +583,8 @@ async function transcribe(signal,measure=false){
    const elapsed=((performance.now()-started)/1000).toFixed(1);
    nodes.measurement.hidden=false;nodes.measurement.textContent='最初の'+fmt(end)+'のテスト結果：'+(preview.join(' ').trim()||'文字は検出されませんでした。');
    note('30秒テスト完了：'+elapsed+'秒。'+backendLabel(backend)+'。音声準備とモデル読込を含みます。'+(capped||flagged?' 不安定な区間は聞き直してください。':''));
-   if(cpuFallback)explainBackend('GPUからCPUに切り替えて完了しました。');return;
+   if(smallFallback)explainBackend('Smallが止まった区間から、Base＋CPUで続けて完了しました。');
+   else if(cpuFallback)explainBackend('GPUからCPUに切り替えて完了しました。');return;
   }
   for(const [k,w] of windows.entries()){
    safeSignal();if(w.b<=state.firstAt+.00001)continue;
@@ -589,7 +634,8 @@ async function transcribe(signal,measure=false){
   state.groups=ready;state.detectInfo={voice,quiet,voiceThreshold:voice,quietThreshold:quiet,offset};
   await store();
   note('文字起こしが終わりました。'+(capped||flagged?'不安定な区間は聞き直してください。':'「言い直し候補を探す」へ進めます。'));
- if(cpuFallback)explainBackend('GPUからCPUに切り替えて完了しました。');paint();return true;
+ if(smallFallback)explainBackend('Smallが止まった区間から、Base＋CPUで続けて完了しました。');
+   else if(cpuFallback)explainBackend('GPUからCPUに切り替えて完了しました。');paint();return true;
  }finally{signal.removeEventListener('abort',stop);await closeAsr();}
 }
 nodes.transcribe.onclick=()=>void task(signal=>logTask(signal,()=>transcribe(signal)));
@@ -685,11 +731,11 @@ silenceCut.onclick=()=>void task(async signal=>{
  const result=await applyLayer('silence',auto,signal,gap);
  note((auto.length?'無音カットを適用しました。「（間）」を押すと戻せます。':'短くできる無音は見つかりませんでした。')+result);
 });
-async function readyForAuto(signal){
- const model=nodes.modelType.value,mod=await import('./asr.mjs');
+async function readyForAuto(signal,model=nodes.modelType.value){
+ const mod=await import('./asr.mjs');
  if(await mod.cachedASR(model))return;
  note('初回だけ、無料の文字起こしモデルを端末に保存しています…');
- journal.record('モデルの取得と保存',{estimatedBytes:modelBytes[model]});
+ journal.record('モデルの取得と保存',{estimatedBytes:modelBytes[model],detail:'Whisper '+model+'。'});
  const asr=await getAsr(model),stop=()=>asr.close();
  signal.addEventListener('abort',stop,{once:true});
  try{await asr.init({model,prepareOnly:true,allowDownload:true});safeSignal();}
@@ -722,7 +768,9 @@ autoCut.onclick=()=>void task(signal=>logTask(signal,async()=>{
  safeSignal();
  const uncertain=(state.secondary||[]).filter(q=>q.needsReview).map(q=>[frame(q.s),frame(q.z)]);
  const seen=new Map((state.suggestions||[]).filter(q=>q.done==='keep').map(q=>[q.id,q]));
- candidates=candidates.filter(q=>!seen.has(q.id)).map(q=>uncertain.some(r=>intersect(r,[q.a,q.b]))?{...q,confidence:'review'}:q);
+ candidates=candidates.filter(q=>!seen.has(q.id)).map(q=>uncertain.some(r=>intersect(r,[q.a,q.b]))?{
+   ...q,confidence:'review',reason:[q.reason,'2回目の文字起こしが不安定だった区間です'].filter(Boolean).join('。')
+ }:q);
  const auto=buildAutoCuts({duration:info.durationSeconds,rms:state.rms,peaks:state.peaks,words:state.base.flatMap(x=>x.words),
    groups:state.groups,candidates,fps:info.fps||30,includeSilence:false});
  const result=await applyLayer('speech',auto,signal);

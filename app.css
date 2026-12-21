@@ -38,3 +38,6 @@ progress{width:100%;height:1rem}
 .mov-compare{max-width:100%;overflow:auto;overscroll-behavior-inline:contain}
 .mov-compare table{border-collapse:collapse;font-size:.84rem;text-align:left}
 .mov-compare td,.mov-compare th{border:1px solid #c5d3dd;padding:.4rem .55rem;min-width:8.5rem;vertical-align:top;overflow-wrap:anywhere}
+
+#whyDialog{width:min(90vw,32rem);border:1px solid var(--line);border-radius:.85rem;color:var(--ink)}
+#whyDialog::backdrop{background:#1816309e}

@@ -43,5 +43,8 @@
   "./audio-check.mjs",
   "./mov-compare.mjs",
   "./mov-date.mjs",
-  "./auto-layers.mjs"
+  "./auto-layers.mjs",
+  "./small-cpu.mjs",
+  "./vendor-small/small-cpu.mjs",
+  "./vendor-small/small-cpu.wasm"
 ]

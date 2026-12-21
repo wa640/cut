@@ -25,7 +25,8 @@ export function createASR({onProgress=()=>{}}={}) {
     if(data.error) pending.reject(Object.assign(new Error(data.error),{code:data.code}));
     else pending.resolve(data.value);
   };
-  w.onerror=(e)=>fail(new Error(e.message||'文字起こしの準備に失敗しました。'));
+  w.onerror=(e)=>fail(Object.assign(new Error(e.message||'文字起こしの準備に失敗しました。'),{code:'ASR_WORKER'}));
+  w.onmessageerror=()=>fail(Object.assign(new Error('文字起こしの途中で結果を受け取れませんでした。'),{code:'ASR_WORKER'}));
   function call(data,transfer=[]) {
     if(closed)return Promise.reject(new Error('文字起こしを停止しました。'));
     return new Promise((resolve,reject)=>{

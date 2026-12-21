@@ -19,15 +19,9 @@ const base = {
   },
 };
 const small = {
-  id: 'Xenova/whisper-small',
-  revision: '2d67713f236afa48a18992566e7647f6ca848e13',
-  label: 'Whisper Small（日本語対応・軽め）', dtype:'q4',
-  files: {
-    'config.json':2232,'generation_config.json':3837,'preprocessor_config.json':339,
-    'tokenizer.json':2480466,'tokenizer_config.json':282683,
-    'onnx/encoder_model_q4.onnx':66134815,
-    'onnx/decoder_model_merged_q4.onnx':233230238,
-  },
+  id:'ggerganov/whisper.cpp',revision:'5359861c739e955e79d9a303bcbc70fb988958b1',
+  label:'Whisper Small（省メモリ版・CPU）',format:'ggml-q5_1',
+  files:{'ggml-small-q5_1.bin':190085487},
 };
 const kotoba = {
   id: 'willopcbeta/kotoba-whisper-v2.2-ONNX',
@@ -45,6 +39,7 @@ export const MODELS=Object.freeze(Object.fromEntries(Object.entries({tiny,base,s
 export const MODEL_CACHE='silencecut-asr-models-v1';
 export const modelURL=(m,file)=>ROOT+m.id+'/resolve/'+m.revision+'/'+file;
 export const ASR_RUNTIME_ASSETS=[
- './asr.mjs','./asr-models.mjs','./asr-worker.mjs','./asr-two-pass.mjs',
+ './asr.mjs','./asr-models.mjs','./asr-worker.mjs','./asr-two-pass.mjs','./small-cpu.mjs',
+ './vendor-small/small-cpu.mjs','./vendor-small/small-cpu.wasm',
  './vendor-asr/transformers.min.mjs','./vendor-asr/ort.bundle.min.mjs','./vendor-asr/ort-wasm-simd-threaded.jsep.mjs','./vendor-asr/ort-wasm-simd-threaded.jsep.wasm',
 ];

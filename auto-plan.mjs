@@ -25,16 +25,16 @@ export function buildAutoCuts({duration,rms=[],peaks=[],words=[],groups=[],candi
  fps=finite(fps)&&fps>0?fps:30;
  const smallest=Math.max(.065,1.15/fps);
  const timed=wordsWithTimes(words,groups,duration),out=[];
- const add=(start,end,label,level='review')=>{
+ const add=(start,end,label,level='review',reason)=>{
   if(!finite(start)||!finite(end))return;
   start=bound(start,0,duration);end=bound(end,start,duration);
-  if(end-start>=smallest-1e-8)out.push({start,end,label,level});
+  if(end-start>=smallest-1e-8)out.push({start,end,label,level,reason});
  };
  for(const c of candidates||[]){
   if(!c||c.manual||c.state==='keep'||c.type==='無音'||c.type==='手動')continue;
-  const a=finite(c.start)?c.start:c.a/fps,b=finite(c.end)?c.end:c.b/fps;
+  const a=finite(c.startSeconds)?c.startSeconds:finite(c.start)?c.start:c.a/fps,b=finite(c.endSeconds)?c.endSeconds:finite(c.end)?c.end:c.b/fps;
   const label=c.type==='要確認'?(c.keepText?'言い直し・重複':'フィラー・言い間違いの可能性'):(c.type||'言い直し・重複');
-  add(a,b,label,c.confidence==='high'||c.confidence==='certain'?'certain':'review');
+  add(a,b,label,c.confidence==='high'||c.confidence==='certain'?'certain':'review',c.reason);
  }
  const native=out.slice();
  if(includeSilence)out.push(...buildSilenceCuts({duration,rms,peaks,fps,keepGap}));
@@ -47,7 +47,10 @@ export function buildAutoCuts({duration,rms=[],peaks=[],words=[],groups=[],candi
   if(native.some(c=>Math.min(b.end,c.end)-Math.max(a.start,c.start)>(b.end-a.start)*.48))return;
   const s=quietBoundary(rms,a.start,{min:Math.max(0,Math.min(a.start,p?.end??0)),max:Math.min(b.end,a.start+.035),radius:.12});
   const e=quietBoundary(rms,b.end,{min:Math.max(s,b.end-.035),max:Math.max(b.end,n?.start??duration),radius:.12});
-  add(s,e,label,level);
+  const reason=label==='フィラー'?'ためらいの語に見えますが、文の一部の可能性があります':
+   label==='重複の可能性'?'短い同じ言葉が続いていますが、意図した繰り返しの可能性があります':
+   '言い換えの合図の前に続く語です。削っても自然か聞いて確認してください';
+  add(s,e,label,level,level==='review'?reason:undefined);
  }
  const tokens=timed.map(w=>w.k),repeats=[];
  for(let i=0;i<timed.length;i++){

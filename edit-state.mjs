@@ -62,15 +62,15 @@ export function markTokens(source,markers,cuts,decode){
     start:m.start,end:m.end,gap:true,pause});
 
  }
- const intervals=index(cuts.map(q=>{const [start,end]=decode(q);return {start,end,level:q[5]?.level};}).sort((a,b)=>a.start-b.start));
+ const intervals=index(cuts.map(q=>{const [start,end]=decode(q);return {start,end,level:q[5]?.level,reason:q[5]?.reason};}).sort((a,b)=>a.start-b.start));
  return tokens.sort((a,b)=>a.start-b.start||a.end-b.end).map(t=>{
-  const mid=(t.start+t.end)/2;let cut=false,level='certain';
+  const mid=(t.start+t.end)/2;let cut=false,level='certain';const reasons=new Set();
   for(let j=firstRelevant(intervals,t.start-.000001);j<intervals.length&&intervals[j].start<=Math.max(mid,t.end);j++){
    const v=intervals[j];
    if((v.start<=mid&&mid<v.end)||intersects(v.start,v.end,t.start,t.end)>=.42*Math.max(.015,t.end-t.start)){
-    cut=true;if(v.level==='review')level='review';
+    cut=true;if(v.level==='review'){level='review';if(v.reason)reasons.add(v.reason.replace(/。$/u,''));}
    }
   }
-  return {...t,cut,level};
+  return {...t,cut,level,reasons:[...reasons]};
  });
 }

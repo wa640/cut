@@ -56,7 +56,12 @@ else:
     manual=[x for x in prev if x["manual"] or x.get("adjusted") or
             (x["type"]!="無音" and (x["state"]!="candidate" or x.get("mark")))]
     fresh=[r for r in fresh if not any(max(r["a"],m["a"])<min(r["b"],m["b"]) for m in manual)]
-    result={"candidates":filler.merge(prev,fresh,a),"audit":audit}
+    candidates=filler.merge(prev,fresh,a)
+    fps=a["meta"]["fps"]
+    for item in candidates:
+        item["startSeconds"]=item["a"]/fps
+        item["endSeconds"]=item["b"]/fps
+    result={"candidates":candidates,"audit":audit}
 json.dumps(result,ensure_ascii=False,allow_nan=False,separators=(",",":"))
 `;
 self.onmessage = async ({data}) => {

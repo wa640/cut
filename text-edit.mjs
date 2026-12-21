@@ -1,6 +1,6 @@
-export function mountTextEdit(root,{onEdit,onPreview}){
+export function mountTextEdit(root,{onEdit,onPreview,onHold=onPreview}){
  const d=root.ownerDocument, make=(tag,cls,text)=>{const e=d.createElement(tag);e.className=cls;if(text)e.textContent=text;return e;};
- const toolbar=make('div','touch-tools'),mode=make('button','touch-mode','なぞって範囲を編集'),guide=make('p','touch-guide','タップ：削る・戻す ／ 長押し・ダブルタップ：つなぎ目を聞く。横になぞるとまとめて変更。');
+ const toolbar=make('div','touch-tools'),mode=make('button','touch-mode','なぞって範囲を編集'),guide=make('p','touch-guide','タップ：削る・戻す ／ 長押し：黄色の理由を読む ／ ダブルタップ：つなぎ目を聞く。');
  const keys=make('p','touch-guide','キーボード：矢印で移動、Shift＋矢印で範囲、Enterで編集、Pで試聴。');
  const reader=make('div','touch-reader');reader.setAttribute('role','group');reader.setAttribute('aria-label','語ごとの全文編集');
  mode.type='button';mode.setAttribute('aria-pressed','false');toolbar.append(mode,guide,keys);root.replaceChildren(toolbar,reader);root.classList.add('touch-editor');
@@ -27,7 +27,7 @@ export function mountTextEdit(root,{onEdit,onPreview}){
  mode.onclick=()=>{
   sweep=!sweep;mode.setAttribute('aria-pressed',String(sweep));reader.classList.toggle('touch-sweep',sweep);
   mode.textContent=sweep?'なぞるモードを終了':'なぞって範囲を編集';
-  guide.textContent=sweep?'行をまたいで範囲を選べます。スクロールするときはモードを終了。':'タップ：削る・戻す ／ 長押し・ダブルタップ：つなぎ目を聞く。横になぞるとまとめて変更。';
+  guide.textContent=sweep?'行をまたいで範囲を選べます。スクロールするときはモードを終了。':'タップ：削る・戻す ／ 長押し：黄色の理由を読む ／ ダブルタップ：つなぎ目を聞く。';
  };
  reader.onpointerdown=e=>{
   if(press||!e.isPrimary||e.button!==0)return;
@@ -36,7 +36,7 @@ export function mountTextEdit(root,{onEdit,onPreview}){
   clearPending(!double);i=slot(id);if(i<0)return;
   keyAnchor=null;select(-1,-1);focusId=id;
   const p={pointer:e.pointerId,startId:id,endId:id,x:e.clientX,y:e.clientY,type:e.pointerType,double,drag:false,held:false};
-  p.timer=setTimeout(()=>{const t=data[slot(p.startId)];if(press!==p||p.drag||!t)return;p.held=true;onPreview(t);},550);
+  p.timer=setTimeout(()=>{const t=data[slot(p.startId)];if(press!==p||p.drag||!t)return;p.held=true;onHold(t);},550);
   press=p;try{reader.setPointerCapture(e.pointerId)}catch{}
  };
  reader.onpointermove=e=>{
@@ -65,6 +65,7 @@ export function mountTextEdit(root,{onEdit,onPreview}){
    e.preventDefault();const j=e.key==='Home'?0:e.key==='End'?data.length-1:Math.max(0,Math.min(data.length-1,i+(['ArrowRight','ArrowDown'].includes(e.key)?1:-1)));
    keyAnchor=e.shiftKey?(keyAnchor??i):null;select(keyAnchor??-1,j);focus(j);
   }else if(e.key==='Enter'||e.key===' '){e.preventDefault();if(!e.repeat)edit(keyAnchor??i,i);}
+  else if(e.key==='?'||e.key==='ContextMenu'){e.preventDefault();if(!e.repeat)onHold(data[i]);}
   else if(e.key.toLowerCase()==='p'){e.preventDefault();if(!e.repeat)onPreview(data[i]);}
   else if(e.key==='Escape'){keyAnchor=null;select(-1,-1);}
  };
