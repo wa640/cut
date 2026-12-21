@@ -6,7 +6,7 @@
 <link rel="stylesheet" href="./app.css"><link rel="stylesheet" href="./text-edit.css"><script type="module" src="./app.mjs"></script>
 <title>動画の間カット｜iPad単体</title></head>
 <body><main>
-<header class="top"><p class="tag">iPad単体・v8 改訂版 自動カット</p><h1>動画の間カット</h1>
+<header class="top"><p class="tag">iPad単体・v9 書き出し・写真への保存</p><h1>動画の間カット</h1>
 <p>映像・音声・文字は端末内で処理します。Macとの接続は不要です。</p><p id="cap" role="status">Safariの機能を確認中…</p>
 <div id="recovery" class="recovery" hidden><p id="interrupted" role="status" hidden></p><button id="reselect" type="button">同じ動画を選び直してください</button><p>動画を選び直すと使えるボタンが戻ります。保存済みの編集も読み込みます。</p></div></header>
 <section aria-labelledby="filehead"><h2 id="filehead">1. 動画を選ぶ</h2>
@@ -40,17 +40,18 @@
 <div class="row"><label>開始（秒）<input id="from" type="number" step="0.001" min="0" inputmode="decimal"></label><label>終了（秒）<input id="to" type="number" step="0.001" min="0" inputmode="decimal"></label><button id="cut" disabled>範囲を追加</button></div>
 <div id="cuts"></div></details></section>
 <section aria-labelledby="savehead"><h2 id="savehead">3. 書き出す</h2>
-<p class="warn">映像は再圧縮しません。つなぎの再生に必要な前置きのコマは残ります。カット後のコマまで必要な位置では、自動でずらさず書き出しを止めます。非表示の前置きが残るため、隠したい内容の削除には使わないでください。前置きのある書き出しは、再生ソフトによってつなぎ目で乱れる場合があります。</p>
+<p class="warn">映像は再圧縮しません。つなぎの再生に必要な前置きのコマは残ります。カット後のコマが必要な場合は、0.5秒以内の安全な位置へ書き出し時だけ自動調整します。調整できなければ書き出しを止めます。非表示の前置きが残るため、隠したい内容の削除には使わないでください。前置きのある書き出しは、再生ソフトによってつなぎ目で乱れる場合があります。</p>
 <p class="small">自動カットや全文での調整が終わったら、ここから保存できます。</p>
-<div class="row"><button id="export" disabled>映像を再圧縮せず書き出す</button><button id="share" disabled>共有シートを開く</button><a id="download" class="button" hidden>「ファイル」に保存</a></div>
+<div class="row"><button id="export" disabled>映像を再圧縮せず書き出す</button><button id="share" hidden disabled>写真に保存</button><a id="download" class="button" hidden>「ファイル」に保存</a></div>
+<p id="shareStatus" class="small" role="status" hidden></p>
 <p id="exportStatus" class="export-status" role="status" aria-live="polite" hidden></p>
 <progress id="exportBar" max="1" aria-label="書き出しの進み具合" hidden></progress>
-<div class="row"><button id="exportRetry" hidden>ずらして書き出す</button><button id="exportCancel" hidden>書き出しを中止</button></div>
+<div class="row"><button id="exportCancel" hidden>書き出しを中止</button></div>
 <div class="row"><button id="exportListen" disabled>書き出し結果の音声を聞く（先頭10秒）</button></div>
 <audio id="exportAudio" controls preload="none" hidden aria-label="書き出し結果の音声"></audio><p id="exportAudioInfo" role="status" hidden></p>
 <details id="exportFormat" class="editor-details" hidden><summary>詳細（保存できないときの出力情報）</summary><p id="exportFormatText" class="small"></p></details>
 <p class="small">元のAAC音声も再圧縮しません。音のつなぎに必要な端のパケットは残ります。保存前に、この画面で音声を確認できます。</p>
-<p class="small">書き出したら「共有シートを開く」→「ビデオを保存」。「ビデオを保存」が出ない場合は「ファイル」に保存し、ファイルアプリで動画を開いて、共有メニューを確認してください。保存できたら「写真」で音と色を確認してください。</p>
+<p class="small">書き出し後、可能なら共有シートが開きます。開かない場合は「写真に保存」を押し、「ビデオを保存」を選びます。「ビデオを保存」が出ない場合は「ファイル」に保存し、ファイルアプリで動画を開いて、共有メニューを確認してください。保存できたら「写真」で音と色を確認してください。</p>
 </section>
 <section aria-labelledby="offlinehead"><h2 id="offlinehead">出先で使う前に</h2>
 <p id="offline">オフラインの準備を確認中…</p>

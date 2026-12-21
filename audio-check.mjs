@@ -21,8 +21,8 @@ export function bracketOnly(text){
 export function repeatedBrackets(lines){
  let n=0;
  for(const row of lines){
-  if(row.annotationOnly||bracketOnly(row.text)){if(++n>=2)return true;}
-  else n=0;
+  if(row.annotationOnly||bracketOnly(row.text))n++;
+  else if(String(row.text||'').trim())n=0;
  }
- return false;
+ return n>=2;
 }

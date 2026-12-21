@@ -13,7 +13,7 @@ import {makeAudioCheck,bracketOnly,repeatedBrackets} from './audio-check.mjs';
 const $=id=>document.getElementById(id);
 const nodes=Object.fromEntries(['cap','file','current','preview','model','modelType','transcribe','cancel','job','progress','find','full','fullText','suggestions','lines','from','to','cut','undo','cuts','export','share','download','offline','measure','measurement','interrupted','previewLoad','backend','memory','audioCheck','extracted','audioStats','speechWarn','segmentBox','segmentCount','segments','redo','exportListen','exportAudio','exportAudioInfo'].map(id=>[id,$(id)]));
 let input=null, key='', info=null, df=null, state=null, active=null, playback=null, output=null, downloadable=null, undo=[], offlineReady=false;
-let rows=[],audioURL=null,exportAudioSeconds=0,redoStack=[];
+let rows=[],audioURL=null,exportAudioSeconds=0,redoStack=[],sharingOutput=null;
 const autoCut=$('autoCut'),autoSummary=$('autoSummary'),keepGap=$('keepGap'),redoEdit=$('redoEdit'),clearAuto=$('clearAuto'),remainingOnly=$('remainingOnly');
 const seamPanel=$('seamPanel'),seamVideo=$('seamVideo'),seamStatus=$('seamStatus');
 const seam=createCutPreview(seamVideo,{onStatus:text=>{seamStatus.textContent=text;}});
@@ -24,7 +24,7 @@ let currentTokens=[],baseTokenRows=null,tokenCache=[];
 
 function clearOutput(){
  closeSeam();
- resetExportChoice();
+ resetExportStatus();
  output=null;exportAudioSeconds=0;
  nodes.exportAudio.pause();nodes.exportAudio.removeAttribute('src');nodes.exportAudio.load();
  nodes.exportAudio.hidden=true;nodes.exportAudioInfo.hidden=true;$('exportFormat').hidden=true;
@@ -40,7 +40,8 @@ function clearAudioCheck(){
 function paintSegmentStatus(){
  nodes.segmentBox.hidden=!rows.length;
  nodes.segmentCount.textContent='区間ごとの文字起こし（'+rows.length+'区間）';
- nodes.speechWarn.hidden=!(repeatedBrackets(rows.filter(x=>x.pass!==2))||repeatedBrackets(rows.filter(x=>x.pass===2)));
+ const latest=rows.findLast(x=>x.annotationOnly||x.text?.trim());
+ nodes.speechWarn.hidden=!latest||!repeatedBrackets(rows.filter(x=>x.pass===latest.pass));
  nodes.speechWarn.textContent='括弧だけの文字が続きました。音声が正しく読めていない可能性があります。「取り出した音声を聞く」で確認してください。音声が聞こえる場合は、モデルが声を読み違えた可能性もあります。';
 }
 function segmentLine(row){
@@ -145,7 +146,7 @@ function refresh(){
  redoEdit.disabled=busy||!state||!redoStack.length;clearAuto.disabled=busy||!state?.cuts?.some(q=>q[5]?.auto);
  remainingOnly.disabled=busy||!currentTokens.length;nodes.cancel.hidden=!busy;
  nodes.cut.disabled=busy||!info;nodes.undo.disabled=busy||!undo.length;nodes.cancel.disabled=!busy;
- nodes.share.disabled=busy||!output||typeof navigator.share!=='function';
+ nodes.share.hidden=!output;nodes.share.disabled=busy||!output||sharingOutput===output;
  nodes.exportListen.disabled=busy||!output||!exportAudioSeconds;
 }
 refresh();
@@ -616,7 +617,7 @@ autoCut.onclick=()=>void task(signal=>logTask(signal,async()=>{
  if(!done){
   await readyForAuto(signal);
   if(!await transcribe(signal))return;
- }
+ }else loadSegments(true);
  safeSignal();
  note('無音・フィラー・言い直し・重複を調べています…');
  journal.record('自動カットの候補を調べる');
@@ -672,15 +673,14 @@ nodes.find.onclick=()=>void task(async signal=>{
  state.suggestions=candidates.filter(x=>!unreliable.some(q=>intersect(q,[x.a,x.b]))||decided.has(x.id)).map(x=>decided.get(x.id)||x).filter(x=>!state.cuts.some(q=>intersect(q,[x.a,x.b]))||!!x.done);
  await store();note('候補 '+state.suggestions.filter(s=>!s.done).length+'件。聴いてから選んでください。');paint();
 });
-const exportStatus=$('exportStatus'),exportRetry=$('exportRetry'),exportCancel=$('exportCancel'),exportBar=$('exportBar');
-let proposedExport=null;
-function resetExportChoice(){
- proposedExport=null;exportRetry.hidden=true;exportStatus.hidden=true;exportBar.hidden=true;
+const exportStatus=$('exportStatus'),exportCancel=$('exportCancel'),exportBar=$('exportBar'),shareStatus=$('shareStatus');
+function resetExportStatus(){
+ exportStatus.hidden=true;exportBar.hidden=true;shareStatus.hidden=true;shareStatus.textContent='';
 }
 function reportExport(message,kind='working'){
  exportStatus.hidden=false;exportStatus.dataset.kind=kind;exportStatus.textContent=message;
 }
-function proposeAtSafeEnds(plan,keep,cuts,source,total){
+function proposeAtSafeEnds(plan,keep,cuts,total){
  const affected=plan.residual.filter(r=>r.postrollSamples), shift=[], labels=[];
  const next=keep.map(v=>v.slice());
  const sameShape=keep.length===plan.keepSeconds.length;
@@ -697,48 +697,39 @@ function proposeAtSafeEnds(plan,keep,cuts,source,total){
   if(valid){next[r.interval][1]=e;shift.push(raw-e);}
  }
  const canRetry=affected.length>0&&shift.length===affected.length;
- if(canRetry){
-  proposedExport={keep:next,source,stamp:JSON.stringify(cuts)};
-  exportRetry.hidden=false;
- }
- return 'この切り方は、削るはずの後ろのコマまで必要なため、書き出しを止めました。\n'+labels.join('\n')+
-  (canRetry?'\n最大 '+Math.max(...shift).toFixed(3)+'秒だけ多く削る、上記の調整で書き出せます。保存したカットは変えません。'
-    :'\n「2. 自動カットして全文で直す」で、該当するカットの開始位置を少し早めてください。');
+ return {keep:canRetry?next:null,labels,maxShift:canRetry?Math.max(...shift):0};
 }
-function beginExport(retry=false){
+function beginExport(){
  if(active||!input||!info||!(state?.cuts?.length||state?.autoReady))return;
- const choice=retry?proposedExport:null;
- if(retry&&(!choice||choice.source!==input||choice.stamp!==JSON.stringify(state.cuts))){
-  resetExportChoice();reportExport('編集が変わりました。もう一度、書き出しを押してください。','error');return;
- }
- clearOutput();resetExportChoice();reportExport('書き出し中… 残す映像と元の音声を調べています。');
+ clearOutput();reportExport('書き出し中… 残す映像と元の音声を調べています。');
  exportBar.hidden=false;exportBar.removeAttribute('value');exportCancel.hidden=false;
  void task(async signal=>{
  try{
-  await exportMovie(signal,choice);
+  await exportMovie(signal);
  }catch(e){
   const cancelled=signal.aborted||e?.name==='AbortError';
   reportExport(cancelled?'書き出しを中止しました。':'書き出せませんでした。\n'+msg(e),cancelled?'done':'error');
  }finally{exportCancel.hidden=true;exportBar.hidden=true;}
  });
 }
-nodes.export.onclick=()=>beginExport();
-exportRetry.onclick=()=>beginExport(true);
+nodes.export.onclick=beginExport;
 exportCancel.onclick=()=>active?.abort();
-async function exportMovie(signal,choice){
+async function exportMovie(signal){
  releasePreview();
  const merged=ranges(state.cuts.map(cutSeconds));
- const keep=choice?.keep||[];let a=0;
- if(!choice){
-  for(const [l,h] of merged){if(l>a+.0001)keep.push([a,Math.min(l,info.durationSeconds)]);a=Math.max(a,h);}
-  if(a<info.durationSeconds-.0001)keep.push([a,info.durationSeconds]);
- }
+ let keep=[],a=0;
+ for(const [l,h] of merged){if(l>a+.0001)keep.push([a,Math.min(l,info.durationSeconds)]);a=Math.max(a,h);}
+ if(a<info.durationSeconds-.0001)keep.push([a,info.durationSeconds]);
  if(!keep.length)throw Error('残すところがありません。');
  const {inspectRemuxPlan,remuxMov,inspectExportAudio}=await import('./remux.mjs');
- const plan=await inspectRemuxPlan(input,keep,{signal});safeSignal();
+ let plan=await inspectRemuxPlan(input,keep,{signal}),adjustment=null;safeSignal();
  if(plan.postrollSamples){
-  if(choice)throw Error('調整した位置も安全に書き出せないため止めました。「2. 自動カットして全文で直す」で手動調整してください。');
-  reportExport(proposeAtSafeEnds(plan,keep,state.cuts,input,info.durationSeconds),'error');return;
+  const choice=proposeAtSafeEnds(plan,keep,state.cuts,info.durationSeconds);
+  if(!choice.keep)throw Error('削るはずの後ろのコマが必要で、0.5秒以内に安全な調整先がありません。\n'+choice.labels.join('\n')+'\n「2. 自動カットして全文で直す」でカット位置を調整してください。');
+  reportExport('書き出し中… カットの開始位置を少し早め、安全に書き出せるか確認しています。');
+  const revised=await inspectRemuxPlan(input,choice.keep,{signal});safeSignal();
+  if(revised.postrollSamples)throw Error('調整した位置にも必要なコマが残るため、書き出しを止めました。\n'+choice.labels.join('\n'));
+  keep=choice.keep;plan=revised;adjustment=choice;
  }
  const estimate=await navigator.storage.estimate?.();
  // Export does not allocate decoded audio or depend on AudioEncoder.
@@ -766,8 +757,9 @@ async function exportMovie(signal,choice){
  output=new File([written],written.name,{type:'video/quicktime'});
  downloadable=URL.createObjectURL(output);
  nodes.download.href=downloadable;nodes.download.download=name;nodes.download.hidden=false;
- reportExport((choice?'カット位置を調整して書き出しました。編集には反映していません。':'書き出しました。')+
- (audio.hasAudio?'「書き出し結果の音声を聞く」で確認できます。':'元動画に音声がないため、映像のみです。'),'done');
+ const details=adjustment?'\n書き出しだけカットの開始位置を調整（最大 '+adjustment.maxShift.toFixed(3)+'秒）。保存した編集はそのままです。\n'+adjustment.labels.join('\n'):'';
+ reportExport('書き出しました。'+(audio.hasAudio?'「書き出し結果の音声を聞く」で確認できます。':'元動画に音声がないため、映像のみです。')+details,'done');
+ void shareOutput(true);
 }
 nodes.exportListen.onclick=()=>{
  if(!downloadable||!exportAudioSeconds)return;
@@ -788,16 +780,34 @@ nodes.exportAudio.addEventListener('timeupdate',()=>{
 nodes.exportAudio.addEventListener('error',()=>{
  if(exportAudioSeconds)reportExport('この画面では再生できません。「ファイル」に保存して音を確認してください。');
 });
-nodes.share.onclick=()=>{
- if(!output)return;
+function showShare(text){shareStatus.hidden=!text;shareStatus.textContent=text;}
+async function shareOutput(automatic){
+ const current=output;
+ if(!current||sharingOutput===current)return;
+ const notify=text=>{if(current===output)showShare(text);};
+ const fallback='このブラウザでは動画の共有シートを開けません。「ファイル」に保存し、ファイルアプリで開いて共有してください。';
  try{
-  // Blob-backed File: this does not call arrayBuffer() on the output.
-  const name=output.name.replace(/\.[^.]+$/,'')+'.mov';
-  const file=output.type==='video/quicktime'&&output.name===name?output:new File([output],name,{type:'video/quicktime'});
+  // Keep file sharing tied to the current local MOV. Do not read it into RAM.
+  const name=current.name.replace(/\.[^.]+$/,'')+'.mov';
+  const file=current.type==='video/quicktime'&&current.name===name?current:new File([current],name,{type:'video/quicktime'});
   const data={files:[file]};
-  if(!navigator.canShare?.(data)){reportExport('このSafariでは動画ファイルを共有できません。「ファイル」に保存し、ファイルアプリで動画を開いて共有を試してください。');return;}
-  navigator.share(data).catch(e=>{if(e.name!=='AbortError')reportExport('共有できませんでした。「ファイル」に保存し、ファイルアプリで動画を開いて共有を試してください。');});
- }catch(e){reportExport('共有できませんでした。\n'+msg(e),'error');}
-};
+  if(typeof navigator.share!=='function'||!navigator.canShare?.(data)){
+   notify(fallback);return;
+  }
+  if(automatic&&navigator.userActivation?.isActive===false){
+   notify('「写真に保存」を押すと共有シートが開きます。');return;
+  }
+  sharingOutput=current;refresh();
+  await navigator.share(data);
+  notify('「ビデオを保存」を選んだら、「写真」で確認してください。');
+ }catch(e){
+  if(e?.name==='AbortError'||e?.name==='NotAllowedError'){
+   notify(automatic?'「写真に保存」を押すと共有シートを開き直せます。':'共有シートで保存できませんでした。開き直すか、「ファイル」に保存してください。');
+  }else notify(fallback);
+ }finally{
+  if(sharingOutput===current){sharingOutput=null;refresh();}
+ }
+}
+nodes.share.onclick=()=>void shareOutput(false);
 
 editor.render([]);
