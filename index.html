@@ -6,7 +6,7 @@
 <link rel="stylesheet" href="./app.css"><link rel="stylesheet" href="./text-edit.css"><script type="module" src="./app.mjs"></script>
 <title>動画の間カット｜iPad単体</title></head>
 <body><main>
-<header class="top"><p class="tag">iPad単体・v15 声の取りこぼし対策</p><h1>動画の間カット</h1>
+<header class="top"><p class="tag">iPad単体・v16 重複と読み直し時間を調整</p><h1>動画の間カット</h1>
 <p>映像・音声・文字は端末内で処理します。Macとの接続は不要です。</p><p id="cap" role="status">Safariの機能を確認中…</p>
 <div id="recovery" class="recovery" hidden><p id="interrupted" role="status" hidden></p><button id="reselect" type="button">同じ動画を選び直してください</button><p>動画を選び直すと使えるボタンが戻ります。保存済みの編集も読み込みます。</p></div></header>
 <section aria-labelledby="filehead"><h2 id="filehead">1. 動画を選ぶ</h2>
@@ -29,7 +29,7 @@
 <p class="small">チェックを外すと、書き出した時刻を動画の日付に使います。</p>
 <button id="previewLoad" disabled>元の動画を再生</button><video id="preview" controls playsinline preload="none" hidden></video>
 <div class="row"><label>文字起こしモデル<select id="modelType"><option value="tiny">Whisper Tiny（最軽量・約99MB）</option><option value="base">Whisper Base（予備・約145MB）</option><option value="reazon" selected>ReazonSpeech int8（おすすめ・日本語専用・約169MB）</option><option value="small">Whisper Small（省メモリ版・CPU・約190MB）</option><option value="kotoba">日本語重視（約538MB・対応GPUを確認）</option></select></label><label>処理方法<select id="backend"><option value="wasm" selected>CPU（WASM・おすすめ）</option><option value="webgpu">GPU（実験用・落ちる場合あり）</option></select></label><button id="model">初回：無料モデルを準備する</button><button id="measure" disabled>最初の30秒だけ試す</button><button id="transcribe" disabled>文字起こしだけ実行</button></div>
-<button id="prepareVoiceBase" type="button">声の再確認用Baseを準備（初回約60MB）</button>
+<button id="prepareVoiceBase" type="button">声の再確認用Baseを準備（任意・初回約60MB）</button>
 <p id="backendNote" class="warn" role="status" hidden></p>
 <p class="small">ReazonSpeechは日本語専用で、CPUを使います。ReazonSpeechとSmallにはWASM確保の上限があります。Smallは実験用です。WASMの確保上限は937.5 MiBです（Safari全体ではありません）。止まればBase＋CPUで続けます。ページが落ちた場合は同じ動画を選び直してください。</p>
 <p class="small">モデルとプログラムだけをダウンロードします。Safariを切り替えたり閉じたりすると処理は止まりますが、保存済みの区間から再開できます。</p>

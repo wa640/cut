@@ -90,22 +90,30 @@ export function ownWindowWords(rows,w,prior=[]){
   .map(x=>mid(x)<w.l-.06||mid(x)>w.r+.06
     ?{...x,start:clamp(x.start,w.l,w.r),end:clamp(x.end,w.l,w.r),timed:false}:x);
 }
-export function knownSpans(words,duration,{pad=true}={}){
- return unionSpans(words.filter(w=>textWord(w)&&w.timed&&!w.needsReview&&finite(w.start)&&finite(w.end)&&w.end-w.start>=.012)
-   .map(w=>[clamp(w.start-(pad?.065:0),0,duration),clamp(Math.min(w.end,w.start+.64)+(pad?.095:0),0,duration)]),pad?.095:0);
+// Reazon's token END is an estimate, while START comes from the encoder.
+// Bridge a sub-0.6s interval to the next reliable onset instead of marking
+// normal interior syllables as untranscribed. Never extend over a ≥0.6s gap.
+export function timedWordSpans(words,duration){
+ const src=(words||[]).filter(w=>textWord(w)&&w.timed&&!w.needsReview&&finite(w.start)&&finite(w.end)
+   &&w.end-w.start>=.012&&w.end>=0&&w.start<duration).slice().sort((a,b)=>a.start-b.start||a.end-b.end);
+ return src.map((w,i)=>{
+  const a=clamp(w.start,0,duration),actual=clamp(Math.min(w.end,w.start+.75),a,duration);
+  const next=src[i+1]?.start;
+  const floor=finite(next)&&next>=actual&&next-actual<.6-EPS?Math.min(duration,next):actual;
+  return {a,b:floor,w};
+ });
+}
+export function knownSpans(words,duration){
+ return unionSpans(timedWordSpans(words,duration).map(({a,b})=>[a,b]));
 }
 export function coverageStats(voice,words,duration){
  const spans=unionSpans(voice),known=knownSpans(words,duration);
- const missing=subtractSpans(spans,known),rawMissing=subtractSpans(spans,knownSpans(words,duration,{pad:false})),sum=rows=>rows.reduce((n,[a,b])=>n+b-a,0);
- // Edge gaps down to 0.16s matter for short fillers. Inside a voiced
- // region, readings must be absent for at least 0.30s to trigger retry.
+ const missing=subtractSpans(spans,known),sum=rows=>rows.reduce((n,[a,b])=>n+b-a,0);
  const holes=[];let at=0;
- for(const [a,b] of rawMissing){
+ for(const [a,b] of missing){
   while(at<spans.length-1&&spans[at][1]<a+EPS)at++;
   const [s,z]=spans[at],edge=a-s<.021||z-b<.021;
-  if(b-a>=.30-EPS||(edge&&b-a>=.16-EPS)){
-   holes.push({start:a,end:b,edge,short:edge&&b-a<.60,isolated:z-s<.64&&!spans.some((x,i)=>i!==at&&spanOverlap(x,[a-.48,b+.48])>.02)});
-  }
+  if(b-a>=.5-EPS)holes.push({start:a,end:b,edge,short:edge&&b-a<.60-EPS});
  }
  const voiced=sum(spans),uncovered=sum(missing);
  return {voiced,covered:Math.max(0,voiced-uncovered),ratio:voiced?clamp((voiced-uncovered)/voiced,0,1):null,holes};
@@ -113,48 +121,22 @@ export function coverageStats(voice,words,duration){
 export function rescueUnits(holes,duration){
  const out=[];
  for(const h of holes){
-  for(let l=h.start;l<h.end-EPS;l+=8.9){
-   const r=Math.min(h.end,l+8.9);
-   out.push({...h,l,r,a:Math.max(0,l-.5),b:Math.min(duration,r+.5),voiced:Math.max(.1,r-l)});
+  const count=Math.max(1,Math.ceil((h.end-h.start)/8.9));
+  const span=(h.end-h.start)/count;
+  for(let i=0;i<count;i++){
+   const l=h.start+i*span,r=i===count-1?h.end:l+span;
+   if(r-l<.5-EPS)continue;
+   out.push({...h,l,r,a:Math.max(0,l-.5),b:Math.min(duration,r+.5),voiced:r-l});
   }
  }
  return out;
 }
-const fillers=new Set(['え','えー','ええ','えーと','ええと','えっと','えーっと','ええっと','あ','あー','あの','あのー','あのう','うーん','うん','んー','そのー','まあ','まー']);
-const fillerKey=s=>lex(s).replace(/[ァ-ヶ]/g,x=>String.fromCharCode(x.charCodeAt(0)-96));
-export function rescuedWords(packet,unit,existing=[],{allowFiller=false}={}){
- if(!packet||packet.annotationOnly||!lex(packet.text))return [];
- const short=unit.short&&unit.r-unit.l<.6;
- const ws=(packet.words||[]).filter(w=>textWord(w)&&w.timed&&finite(w.start)&&finite(w.end)&&w.end-w.start>=.012
-   &&mid(w)>=unit.l-.045&&mid(w)<=unit.r+.035&&spanOverlap([w.start,w.end],[unit.l,unit.r])>=.012
-   &&!duplicateIn(w,existing));
- const detected=ws.map(x=>x.text).join('')||(unit.isolated&&!packet.needsReview?packet.text:''),target=fillerKey(detected);
- if(allowFiller&&short&&fillers.has(target)){
-  return [{text:detected.trim(),start:unit.l,end:unit.r,timed:true,p:.55,filler:true,
-    reason:'短い声をWhisper Baseで聞き直し、フィラーの可能性がありました。'}];
- }
- if(packet.needsReview)return [];
- if(allowFiller&&unit.r-unit.l<4&&/ご視聴(?:いただき)?ありがとう|ありがとうございました|チャンネル登録/u.test(lex(packet.text)))return [];
- const timed=ws.map(w=>({...w,start:Math.max(unit.l,w.start),end:Math.min(unit.r,w.end)})).filter(w=>w.end-w.start>=.012);
- const groups=[];
- for(const w of timed){
-  const tail=groups.at(-1);
-  if(tail&&w.start-tail.at(-1).end<=.24)tail.push(w);else groups.push([w]);
- }
- return groups.flatMap(g=>{
-  const length=[...lex(g.map(w=>w.text).join(''))].length;
-  const span=g.at(-1).end-g[0].start;
-  const support=unionSpans(g.map(w=>[w.start,w.end])).reduce((n,[a,b])=>n+b-a,0);
-  // An isolated character or courtesy hallucination is not enough evidence
-  // to replace a real voice marker. Exact short fillers are handled above.
-  return length>=(allowFiller?3:2)&&length<=Math.max(3,Math.ceil((span+.10)*15))
-    &&support>=Math.min(.14,(unit.r-unit.l)*.28)?g:[];
- });
-}
+export const eligibleBaseHole=h=>h.end-h.start>=.8-EPS||
+  (h.edge&&h.end-h.start>=.5-EPS&&h.end-h.start<.6-EPS);
 export function coverageMarkers(holes,acoustic=[]){
- return (holes||[]).map(({start,end},i)=>{
+ return (holes||[]).filter(h=>h.end-h.start>=.5-EPS).map(({start,end},i)=>{
   const hit=acoustic.find(q=>spanOverlap([start,end],[q.startSeconds,q.endSeconds])>.13);
-  return {id:'voice15-'+i+'-'+start.toFixed(3),text:'（声・文字なし '+(end-start).toFixed(1)+'秒）',
+  return {id:'voice16-'+i+'-'+start.toFixed(3),text:'（声・文字なし '+(end-start).toFixed(1)+'秒）',
     start,end,gap:true,untranscribed:true,reviewHint:!!hit,reason:hit?.reason};
  });
 }

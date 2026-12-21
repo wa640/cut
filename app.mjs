@@ -298,7 +298,8 @@ function paintEditor(){
   baseTokenRows=state.base;tokenCache=transcriptTokens(state.base,info.durationSeconds);tokenCache.baseCount=state.base.length;
  }
  const coverage=state.voiceCoverage;
- const extra=(coverage?.recovered||[]).map((w,i)=>({...w,id:'rescued15-'+i+'-'+w.start.toFixed(3)}));
+ const extra=(coverage?.recovered||[]).map((w,i)=>({...w,id:'rescued16-'+i+'-'+w.start.toFixed(3),
+  reviewHint:!!w.filler,reason:w.reason}));
  const markers=coverageMarkers(coverage?.holes,coverage?.acoustic);
  for(const [i,q] of (coverage?.acoustic||[]).entries()){
   const match=markers.findIndex(t=>spanOverlap([t.start,t.end],[q.startSeconds,q.endSeconds])>=.12);
@@ -312,7 +313,9 @@ function paintEditor(){
   const percentage=coverage.ratio==null?'声区間なし':(100*coverage.ratio).toFixed(1)+'%';
   voiceCoverage.textContent='声のうち文字になった割合（推定） '+percentage+' ／ 文字なしの声 '+coverage.holes.length+'か所'
     +(coverage.scanMode==='音量のみ'?' ／ 音量だけで推定':'')
-    +(coverage.baseSkipped||coverage.errors?.length?' ／ 一部の読み直しは完了していません。':'');
+    +(coverage.budget?.timedOut?' ／ 時間上限で読み直しを終了。未確認の声は残す':'')
+    +(coverage.budget?.baseNeedsDownload?' ／ Base未準備。必要なら「詳細」から準備できます':'')
+    +(coverage.errors?.length?' ／ 一部の読み直しは未完了':'');
  }
  const speech=state.cuts.filter(q=>q[5]?.layer==='speech'),yellow=speech.filter(q=>q[5].level==='review').length;
  const silence=state.cuts.filter(q=>q[5]?.layer==='silence');
@@ -397,6 +400,26 @@ nodes.file.onchange=()=>void task(async signal=>{
  const fingerprintKey=await fingerprint(file);
  const found=await read('p:'+fingerprintKey);
  info=next;input=file;key=fingerprintKey;state=found?.version===1?found:initState();migrateLayers(state);layerFrameGrid=null;df=await localFolder(key);undo=[];redoStack=[];remainingOnly.checked=false;keepGap.value=String(state.keepGap??.30);
+ const hasOldRetries=state.voiceCoverage&&state.voiceCoverage.version!==coverageVersion;
+ const hasOldOverlappingText=state.voiceWindowMode==='overlap-v15';
+ if(hasOldRetries||hasOldOverlappingText||state.voiceFix&&state.voiceFix.schema!==coverageVersion){
+  state.voiceFix={schema:coverageVersion};state.voiceCoverage=null;
+  if(state.voiceScan?.version===3)state.voiceScan.version=coverageVersion;
+ }
+ if(hasOldRetries||hasOldOverlappingText){
+  // Discard v15-generated speech cuts and merged second-pass output. Keep
+  // explicit manual choices, legacy native results, and the silence layer.
+  state.autoLayers.speech=[];state.autoRuns.speech=false;
+  state.cuts=state.cuts.filter(q=>!q[5]?.auto||q[5]?.layer==='silence');
+  state.autoMarkers=(state.autoMarkers||[]).filter(x=>x.layer==='silence');
+  state.autoReady=!!state.autoRuns.silence;
+  state.groups=[];state.suggestions=(state.suggestions||[]).filter(x=>x.done);
+  if(hasOldOverlappingText){
+   Object.assign(state,{firstAt:0,secondAt:0,base:[],secondary:[],secondaryDisplay:[],plan:null,
+    detectInfo:null,voiceWindowMode:'stable16'});
+  }
+  await store();
+ }
  const oldVideo=priorJob?.video, sameFingerprint=!!oldVideo?.fingerprint&&oldVideo.fingerprint===fingerprintKey;
  const interruptedCoverage=sameFingerprint&&lastAsrEvent?.phase?.startsWith('取りこぼしを');
  const resumeBase=!interruptedCoverage&&sameInterruptedFile(file,fingerprintKey,next.durationSeconds);
@@ -419,7 +442,7 @@ nodes.file.onchange=()=>void task(async signal=>{
  releasePreview();clearAudioCheck();nodes.measurement.hidden=true;loadSegments(true);
  clearOutput();
  nodes.current.textContent=file.name+' ／ '+sizeText(file.size)+' ／ '+fmt(info.durationSeconds)+(found?' ／ 続きの作業を復元':'');
- note(found?'続きから作業できます。':'元の動画は変更しません。');
+ note(hasOldRetries||hasOldOverlappingText?'v15の読み直しと自動の言い直しカットを解除しました。手動カットは残っています。':found?'続きから作業できます。':'元の動画は変更しません。');
  paint();
 });
 async function getAsr(model,backend=nodes.backend.value,report){
@@ -451,9 +474,11 @@ prepareVoiceBase.onclick=()=>void task(signal=>logTask(signal,async()=>{
  if(state){if(state.voiceFix)state.voiceFix.skipBase=false;if(state.voiceCoverage?.errors?.length||state.voiceCoverage?.baseSkipped)state.voiceCoverage=null;await store();paint();}
  note('声の再確認用Baseを準備しました。');
 }));
-const coverageVersion=3;
+const coverageVersion=16;
 function primaryWords(){return state.base.flatMap(g=>g.words||[]);}
-function combinedWords(){return [...primaryWords(),...(state.voiceCoverage?.recovered||[])].sort((a,b)=>a.start-b.start||a.end-b.end);}
+// Read-back insertions are for the transcript and hand editing only. The
+// ANCHOR12 candidate engine must not use them as evidence for an auto cut.
+function combinedWords(){return primaryWords();}
 async function scanSpeechCoverage(pcm,end,signal,{ephemeral=false}={}){
  const saved=!ephemeral&&state.voiceScan;
  if(saved?.version===coverageVersion&&Math.abs(saved.end-end)<.00001)return saved;
@@ -472,13 +497,13 @@ async function scanSpeechCoverage(pcm,end,signal,{ephemeral=false}={}){
  if(!ephemeral){state.voiceScan=scan;await store();}
  return scan;
 }
-async function finishCoverage(pcm,scan,end,signal,skipReazon){
+async function finishCoverage(pcm,scan,end,signal,skipReazon,mainMs){
  if(state.voiceCoverage?.version===coverageVersion)return;
- const checkpoint=state.voiceFix??(state.voiceFix={});
+ const checkpoint=state.voiceFix??(state.voiceFix={schema:coverageVersion});
  note('声があるのに文字にならなかった区間を調べています…');
  journal.record('声と文字の時刻を照合');
  const results=await fillCoverage({pcm,voice:scan.voice,words:primaryWords(),duration:end,signal,checkpoint,
-  scanMode:scan.mode,skipBase:!!checkpoint.skipBase,skipReazon:!!skipReazon||!!checkpoint.skipReazon,persist:async()=>{await store();},
+  scanMode:scan.mode,mainMs,skipBase:!!checkpoint.skipBase,skipReazon:!!skipReazon||!!checkpoint.skipReazon,persist:async()=>{await store();},
   onProgress(e){
    if(e.phase==='download'){note('取りこぼし確認用の無料モデルを端末に保存しています…');return;}
    const detail=modelName(e.model)+'。'+fmt(e.span.l)+'〜'+fmt(e.span.r);
@@ -501,14 +526,8 @@ async function finishCoverage(pcm,scan,end,signal,skipReazon){
  }
  safeSignal();
  state.voiceCoverage={...results,version:coverageVersion,acoustic,acousticError};
- for(const g of (state.groups||[])){
-  const added=results.recovered.filter(w=>spanOverlap([w.start,w.end],[g.start,g.end])>.016&&!duplicateIn(w,g.second_words||[]));
-  if(added.length){
-   g.second_words=[...(g.second_words||[]),...added].sort((a,b)=>a.start-b.start||a.end-b.end);
-   g.second=g.second_words.map(x=>x.text).join('');
-  }
- }
- if(results.holes.length&&state.cuts.some(q=>q[5]?.auto&&results.holes.some(h=>spanOverlap(cutSeconds(q),[h.start,h.end])>.012))){
+ const protectedHoles=results.initial.holes;
+ if(protectedHoles.length&&state.cuts.some(q=>q[5]?.auto&&protectedHoles.some(h=>spanOverlap(cutSeconds(q),[h.start,h.end])>.012))){
   const adjusted=await combined(state.autoLayers,signal);
   safeSignal();invalidateOutput();saveLayerResult(adjusted);
  }
@@ -699,9 +718,12 @@ async function transcribe(signal,measure=false){
   }
   loadSegments(!measure);
   if(!measure&&!state.voiceWindowMode){
-   state.voiceWindowMode=state.firstAt>0?'legacy':'overlap-v15';await store();
+   state.voiceWindowMode='stable16';await store();
   }
-  const windows=(measure||state.voiceWindowMode==='overlap-v15')&&scan.windows.length?scan.windows:planContextWindows(gate,state.rms,end);
+  // Preserve the stable v14 first pass. v15 widened overlapping speech
+  // around joins, creating new duplicates even before retrying holes.
+  const windows=state.voiceWindowMode==='overlap-v15'&&scan.windows.length?scan.windows:
+    planContextWindows(gate,state.rms,end);
   let previousTail=primaryWords().slice(-20);
   if(measure){
    const preview=[];
@@ -774,7 +796,7 @@ async function transcribe(signal,measure=false){
   }
   state.groups=ready;state.detectInfo={voice,quiet,voiceThreshold:voice,quietThreshold:quiet,offset};
   await store();
-  await finishCoverage(pcm,scan,end,signal,failedModel==='reazon'||state.asrOrigin==='reazon');
+  await finishCoverage(pcm,scan,end,signal,failedModel==='reazon'||state.asrOrigin==='reazon',performance.now()-started);
   note('文字起こしが終わりました。'+(capped||flagged?'不安定な区間は聞き直してください。':'「言い直し候補を探す」へ進めます。'));
  if(failedModel)explainBackend(modelName(failedModel)+'が止まった区間から、Base＋CPUで続けて完了しました。');
    else if(cpuFallback)explainBackend('GPUからCPUに切り替えて完了しました。');paint();return true;
@@ -839,7 +861,7 @@ async function combined(layers,signal,skipRepair=false){
    if(count<2_000_000)layerFrameGrid=Float64Array.from({length:count+1},(_,i)=>Math.min(duration,i/fps));
   }
  }
- const overrides=[...(state.voiceCoverage?.holes||[]).map(q=>[q.start,q.end]),...(state.autoKeep||[]),...(state.suggestions||[]).filter(q=>q.done==='keep').map(q=>[seconds(q.a),seconds(q.b)])];
+ const overrides=[...(state.voiceCoverage?.initial?.holes||state.voiceCoverage?.holes||[]).map(q=>[q.start,q.end]),...(state.autoKeep||[]),...(state.suggestions||[]).filter(q=>q.done==='keep').map(q=>[seconds(q.a),seconds(q.b)])];
  const result=combineLayers({manual,layers,overrides,duration,grid:skipRepair?null:layerFrameGrid,
   isQuiet:remainingAudio(),decode:cutSeconds,encode:cutRecord});
  return result;
@@ -909,10 +931,8 @@ autoCut.onclick=()=>void task(signal=>logTask(signal,async()=>{
   }
  }
  safeSignal();
- candidates.push(...(state.voiceCoverage?.recovered||[]).filter(w=>w.filler).map((w,i)=>({
-  id:'basegap-filler-'+i,a:frame(w.start),b:Math.max(frame(w.start)+1,frame(w.end)),
-  startSeconds:w.start,endSeconds:w.end,type:'フィラー',confidence:'review',reason:w.reason
- })));
+ // A short Base finding appears as a yellow, kept word for hand review.
+ // Do not emit it as an automatic deletion candidate.
  const uncertain=(state.secondary||[]).filter(q=>q.needsReview).map(q=>[frame(q.s),frame(q.z)]);
  const seen=new Map((state.suggestions||[]).filter(q=>q.done==='keep').map(q=>[q.id,q]));
  candidates=candidates.filter(q=>!seen.has(q.id)).map(q=>uncertain.some(r=>intersect(r,[q.a,q.b]))?{

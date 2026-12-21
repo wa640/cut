@@ -1,6 +1,8 @@
 import {createASR,cachedASR} from './asr.mjs';
 import {readMono16} from './audio.mjs';
-import {coverageStats,rescueUnits,rescuedWords,estimateVoice,coverageWindows} from './coverage.mjs';
+import {coverageStats,rescueUnits,eligibleBaseHole,estimateVoice,coverageWindows} from './coverage.mjs';
+import {stageRescue,acceptRescues} from './rescue-guard.mjs';
+import {normalizeReadings} from './kana-readings.mjs';
 const stopError=()=>new DOMException('処理を中止しました。','AbortError');
 function live(signal){if(signal?.aborted)throw signal.reason||stopError();}
 async function limited(p,ms){
@@ -35,68 +37,89 @@ export async function voiceSweep({pcm,end,rms,peaks,signal,onProgress=()=>{}}){
  return {voice,windows:coverageWindows(voice,rms,end),mode,warning};
 }
 
-/** Retry holes only. Reazon and compact Base never occupy WASM at once. */
+const retryKey=(m,u)=>[m,u.a,u.b,u.l,u.r].map(x=>typeof x==='number'?Math.round(16000*x):x).join(':');
+const flatten=m=>Object.values(m).flat();
+/** All optional retry work shares one wall-clock deadline (half main time).
+ * Reazon, Base and the dictionary never occupy the tab simultaneously. */
 export async function fillCoverage({pcm,voice,words,duration,signal,checkpoint={},persist=async()=>{},
-  onProgress=()=>{},skipBase=false,skipReazon=false,scanMode=''}){
- const initial=coverageStats(voice,words,duration);
- const stored=checkpoint.reazon??(checkpoint.reazon=[]);
- const storedBase=checkpoint.base??(checkpoint.base=[]);
- const errors=[];
+  onProgress=()=>{},skipBase=false,skipReazon=false,scanMode='',mainMs=0}){
+ const started=performance.now(),budgetMs=Math.max(0,Math.floor(mainMs*.5));
+ // Leave the dictionary time to vet what was found. A slower Base
+ // run must never consume the time needed to reject seam duplicates.
+ const deadline=started+budgetMs,recognitionDeadline=deadline-Math.min(13000,budgetMs*.52);
+ const initial=coverageStats(voice,words,duration),errors=[],attempts={reazon:0,basegap:0};
+ const stored=checkpoint.reazon16??(checkpoint.reazon16={}),storedBase=checkpoint.base16??(checkpoint.base16={});
+ let baseNeedsDownload=false,timedOut=false;
+ const within=()=>performance.now()<recognitionDeadline-25;
+ const cap=async(call,limit=recognitionDeadline)=>{
+  const left=limit-performance.now();
+  if(left<=0)throw Object.assign(Error('読み直しの時間上限に達しました。'),{code:'RETRY_LIMIT'});
+  let timer;
+  try{return await Promise.race([call(),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Object.assign(
+    Error('読み直しの時間上限に達しました。'),{code:'RETRY_LIMIT'})),left);})]);}
+  finally{clearTimeout(timer);}
+ };
  async function phase(model,units,saved,existing){
-  let worker=null,loaded=0,now=-1,bytes=null,done=0;
+  let worker=null,idx=-1,held=0,bytes=null;
   const close=()=>{worker?.close();worker=null;};
+  if(!units.some(u=>!Array.isArray(saved[retryKey(model,u)])))return;
   signal?.addEventListener('abort',close,{once:true});
   try{
-   if(!units.length)return;
-   if(units.every((u,i)=>Array.isArray(saved[i])))return;
-   const have=await cachedASR(model);
+   if(!within()){timedOut=true;return;}
+   if(!await cap(()=>cachedASR(model))){if(model==='basegap')baseNeedsDownload=true;return;}
    for(const [i,u] of units.entries()){
     live(signal);
-    if(Array.isArray(saved[i]))continue;
-    now=i;
-    const report=(wasmBytes=bytes)=>onProgress({phase:'retry',model,at:i,total:units.length,span:u,wasmBytes});
-    try{
-     if(!worker){
-      worker=createASR({onProgress:p=>{if(p?.phase==='memory'&&Number.isFinite(p.wasmBytes)){
-       bytes=Math.max(bytes??0,p.wasmBytes);report(bytes);
-      }else if(p?.phase==='download')onProgress({phase:'download',model,p});}});
-      report();
-      // Automatic Base preparation concerns the public model only.
-      // Never wait on a download in airplane mode.
-      if(!have&&!(await cachedASR(model)))await limited(worker.init({model,backend:'wasm',allowDownload:true,prepareOnly:true}),240000);
-      await limited(worker.init({model,backend:'wasm',allowDownload:false}),120000);
-      loaded=0;
-     }
-     report();const data=await readMono16(pcm,u.a,u.b);
-     const result=await limited(worker.infer(data,{start:u.a,pass:3,transfer:true,memorySafe:true,speechSeconds:u.voiced}),150000);
-     live(signal);
-     // This ASR uses overlapping context but claims only words whose
-     // original timings place them inside the hole, not neighboring text.
-     saved[i]=rescuedWords(result,u,existing,{allowFiller:model==='basegap'});
-     existing.push(...saved[i]);done++;loaded++;await persist(checkpoint);
-     if(loaded>=(model==='basegap'?8:28)||(bytes??0)>=900*1048576){
-      try{await limited(worker.dispose(),700);}catch{}
-      close();bytes=null;
-     }
-    }catch(e){
-     live(signal);errors.push({model,at:now,done,why:String(e?.message||e)});
-     // Changes to the transcript remain saved; don't repeatedly load a
-     // failing model in this job. Unprocessed spans will remain visible.
-     break;
+    const key=retryKey(model,u);
+    if(Array.isArray(saved[key]))continue;
+    if(!within()){timedOut=true;break;}
+    idx=i;
+    const report=()=>onProgress({phase:'retry',model,at:i,total:units.length,span:u,wasmBytes:bytes});
+    if(!worker){
+     worker=createASR({onProgress:p=>{if(p?.phase==='memory'&&Number.isFinite(p.wasmBytes)){bytes=Math.max(bytes??0,p.wasmBytes);report();}}});
+     report();await cap(()=>worker.init({model,backend:'wasm',allowDownload:false}));held=0;
     }
+    report();const data=await cap(()=>readMono16(pcm,u.a,u.b));attempts[model]++;
+    const packet=await cap(()=>worker.infer(data,{start:u.a,pass:3,transfer:true,memorySafe:true,speechSeconds:u.voiced}));
+    live(signal);
+    const block=stageRescue(packet,u,existing,{model});
+    saved[key]=block;
+    existing.push(...block.flatMap(q=>q.words));
+    held++;
+    await cap(()=>persist(checkpoint));
+    if(held>=24||(bytes??0)>=900*1048576){close();bytes=null;}
    }
+  }catch(e){
+   live(signal);
+   if(e?.code==='RETRY_LIMIT')timedOut=true;
+   else errors.push({model,at:idx,why:String(e?.message||e)});
   }finally{
-   if(worker&&!signal?.aborted)try{await limited(worker.dispose(),750);}catch{}
+   // Termination is synchronous. Never start a new engine with the timed-out
+   // one still running, nor wait for an out-of-budget dispose RPC.
    close();signal?.removeEventListener('abort',close);
   }
  }
- const firstUnits=rescueUnits(initial.holes,duration);
- if(!skipReazon)await phase('reazon',firstUnits,stored,[...words,...stored.flat()]);
- const mid=coverageStats(voice,[...words,...stored.flat()],duration);
- const baseUnits=rescueUnits(mid.holes,duration);
- // Base is only run after Reazon has released its worker.
- if(!skipBase)await phase('basegap',baseUnits,storedBase,[...words,...stored.flat(),...storedBase.flat()]);
- const recovered=[...stored.flat(),...storedBase.flat()].filter(Boolean).sort((a,b)=>a.start-b.start||a.end-b.end);
+ const first=rescueUnits(initial.holes,duration).sort((a,b)=>b.voiced-a.voiced||a.l-b.l);
+ if(!skipReazon)await phase('reazon',first,stored,[...words,...flatten(stored).flatMap(q=>q.words)]);
+ const tentative=flatten(stored);
+ const mid=coverageStats(voice,[...words,...tentative.flatMap(q=>q.words)],duration);
+ const second=rescueUnits(mid.holes.filter(eligibleBaseHole),duration).sort((a,b)=>Number(b.short)-Number(a.short)||b.voiced-a.voiced||a.l-b.l);
+ if(!skipBase)await phase('basegap',second,storedBase,[...words,...tentative.flatMap(q=>q.words),...flatten(storedBase).flatMap(q=>q.words)]);
+ live(signal);
+ // Saved entries have sample-bound keys. Ignore any no longer compatible
+ // with this scan, rather than advancing a mismatched positional checkpoint.
+ const valid=(model,units,saved)=>units.flatMap(x=>saved[retryKey(model,x)]??[]);
+ const staged=[...valid('reazon',first,stored),...valid('basegap',second,storedBase)].sort((a,b)=>a.at[0]-b.at[0]);
+ let checked={accepted:[],audit:{added:0,unsafe:0,overlaps:0,echoes:0,unknown:0}};
+ if(staged.length&&performance.now()<deadline){
+  const readAbort=new AbortController(),cancel=()=>readAbort.abort(signal.reason);
+  signal?.addEventListener('abort',cancel,{once:true});
+  const timer=setTimeout(()=>readAbort.abort(Object.assign(Error('読み直しの時間上限に達しました。'),{code:'RETRY_LIMIT'})),Math.max(0,deadline-performance.now()));
+  try{checked=await acceptRescues(staged,words,normalizeReadings,readAbort.signal);}
+  catch(e){live(signal);if(e?.code==='RETRY_LIMIT')timedOut=true;else errors.push({model:'dictionary',why:String(e?.message||e)});}
+  finally{clearTimeout(timer);readAbort.abort();signal?.removeEventListener('abort',cancel);}
+ }else if(staged.length)timedOut=true;
+ const recovered=checked.audit.unsafe?[]:checked.accepted;
  const stats=coverageStats(voice,[...words,...recovered],duration);
- return {...stats,initial,recovered,errors,scanMode,baseSkipped:skipBase&&!!baseUnits.length};
+ const budget={mainMs,budgetMs,actualMs:performance.now()-started,timedOut,attempts,eligibleBase:second.length,baseNeedsDownload};
+ return {...stats,initial,recovered,errors,scanMode,budget,audit:checked.audit,baseSkipped:(skipBase||baseNeedsDownload)&&!!second.length};
 }

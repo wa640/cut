@@ -62,5 +62,8 @@
   "./silero-vad-v6.2.3.onnx",
   "./vendor-vad/ort.wasm.min.mjs",
   "./vendor-vad/ort-wasm-simd-threaded.mjs",
-  "./vendor-vad/ort-wasm-simd-threaded.wasm"
+  "./vendor-vad/ort-wasm-simd-threaded.wasm",
+  "./rescue-guard.mjs",
+  "./kana-readings.mjs",
+  "./kana-worker.mjs"
 ]
