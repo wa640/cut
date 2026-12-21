@@ -1,31 +1,34 @@
-/* Static app only. Model weights are managed by the inference worker's
-   dedicated cache. Nothing read from the file picker enters the network. */
-const VERSION='silencecut-ipad-pilot-11-photos-test';
-const root=new URL('./',self.location);
-const asset=(p)=>new URL(p,root).href;
-self.addEventListener('install',e=>e.waitUntil((async()=>{
- const res=await fetch(asset('assets.json'),{cache:'no-store'});
- if(!res.ok)throw Error('asset list');
- const files=await res.json();
- const cache=await caches.open(VERSION);
- // Sequential to keep initial model-independent setup light.
- for(const path of files){const url=asset(path);if(!url.startsWith(root.href))throw Error('external asset');await cache.add(new Request(url,{cache:'reload'}));}
- await self.skipWaiting();
+/* 動画の間カット iPad版 Service Worker
+   方針: ネット優先（新しい版がすぐ届く）。オフライン時だけ保存済みの物を使う。
+   選んだ動画・音声・文字はネットに送らない（このファイルは同じサイトの部品だけを扱う）。 */
+const VERSION = 'silencecut-ipad-netfirst-12';
+const root = new URL('./', self.location).href;
+
+self.addEventListener('install', () => { self.skipWaiting(); });
+
+self.addEventListener('activate', e => e.waitUntil((async () => {
+  await self.clients.claim();
+  // 開いている画面を新しい版で開き直す
+  const list = await self.clients.matchAll({ type: 'window' });
+  for (const c of list) { try { await c.navigate(c.url); } catch (_) {} }
 })()));
-self.addEventListener('activate',e=>e.waitUntil((async()=>{
- for(const k of await caches.keys())if(k.startsWith('silencecut-ipad-pilot-')&&k!==VERSION)await caches.delete(k);
- await self.clients.claim();
-})()));
-self.addEventListener('fetch',e=>{
- const u=new URL(e.request.url);
- if(e.request.method!=='GET'||u.origin!==root.origin||!u.href.startsWith(root.href))return;
- e.respondWith((async()=>{
-  const cache=await caches.open(VERSION);
-  if(e.request.mode==='navigate'){
-   return (await cache.match(asset('index.html'))) || fetch(e.request);
-  }
-  const cached=await cache.match(e.request,{ignoreSearch:false});
-  if(cached)return cached;
-  return fetch(e.request);
- })());
+
+self.addEventListener('fetch', e => {
+  const u = new URL(e.request.url);
+  if (e.request.method !== 'GET' || u.origin !== new URL(root).origin || !u.href.startsWith(root)) return;
+  e.respondWith((async () => {
+    const cache = await caches.open(VERSION);
+    const isNav = e.request.mode === 'navigate';
+    const key = isNav ? new Request(root + 'index.html') : e.request;
+    try {
+      const res = await fetch(isNav ? root + 'index.html' : e.request, { cache: 'no-cache' });
+      if (res && res.ok) { try { await cache.put(key, res.clone()); } catch (_) {} }
+      return res;
+    } catch (err) {
+      const hit = (await cache.match(key)) || (await caches.match(key));
+      if (hit) return hit;
+      if (isNav) { const any = await caches.match(root + 'index.html'); if (any) return any; }
+      throw err;
+    }
+  })());
 });
