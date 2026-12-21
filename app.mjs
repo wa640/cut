@@ -1,3 +1,5 @@
+import {coverageMarkers,boundedSecond,estimateVoice,coverageWindows,duplicateIn,ownWindowWords,spanOverlap} from './coverage.mjs';
+import {voiceSweep,fillCoverage} from './coverage-flow.mjs';
 import {independentSecond} from './reazon-time.mjs';
 import {repairShortKeeps,makeQuietCheck,invertRanges,mergeKeeps,isShortKeep,expandKeep,shortKeepSummary} from './short-keeps.mjs';
 import {mountTextEdit} from './text-edit.mjs';
@@ -27,14 +29,15 @@ keepRecordingDate.onchange=()=>{try{localStorage.setItem(EXPORT_DATE_PREF,keepRe
 const seam=createCutPreview(seamVideo,{onStatus:text=>{seamStatus.textContent=text;}});
 function closeSeam(){seam.close();if(seamPanel.open)seamPanel.close();}
 $('closeSeam').onclick=closeSeam;seamPanel.addEventListener('close',()=>{if(!seamPanel.open)seam.close();});
-const whyDialog=$('whyDialog'),whyText=$('whyText');
+const whyDialog=$('whyDialog'),whyText=$('whyText'),voiceCoverage=$('voiceCoverage'),prepareVoiceBase=$('prepareVoiceBase');
 let whyWord=null;
 $('whyClose').onclick=()=>whyDialog.close();
-$('whyListen').onclick=()=>{const item=whyWord;whyDialog.close();if(item)playSeam(item);};
+$('whyListen').onclick=()=>{const item=whyWord;whyDialog.close();if(item)(item.untranscribed||item.reviewHint?listenOriginal:playSeam)(item);};
 const editor=mountTextEdit($('touchText'),{onEdit:(items,remove)=>void task(()=>editWords(items,remove)),onPreview:playSeam,
  onHold(t){
-  if(!t.cut||t.level!=='review'){playSeam(t);return;}
-  whyWord=t;whyText.textContent=(t.reasons?.join('。')||'文字起こしや区切りの確かさが低い候補です。')+'。';
+  if(t.untranscribed||t.reviewHint){listenOriginal(t);return;}
+  if(!t.reviewHint&&(!t.cut||t.level!=='review')){playSeam(t);return;}
+  whyWord=t;whyText.textContent=(t.reason||t.reasons?.join('。')||'文字起こしや区切りの確かさが低い候補です。')+'。';
   if(!whyDialog.open)whyDialog.showModal();
  }});
 
@@ -86,7 +89,7 @@ const lastAsrEvent=priorJob?.events?.at(-1);
 const recoveryModel=(lastAsrEvent?.model==='reazon'||lastAsrEvent?.detail?.includes('ReazonSpeech'))?'reazon':
   (lastAsrEvent?.model==='small'||lastAsrEvent?.detail?.includes('Whisper small'))?'small':null;
 const smallOrReazon=m=>m==='small'||m==='reazon';
-const modelName=m=>m==='reazon'?'ReazonSpeech':m==='small'?'Small':'Whisper '+m;
+const modelName=m=>m==='reazon'?'ReazonSpeech':m==='small'?'Small':m==='basegap'?'声の再確認用Base':'Whisper '+m;
 let resumeShown=false;
 function sameInterruptedFile(file,fingerprintKey,duration){
  const old=priorJob?.video;
@@ -105,7 +108,7 @@ if(!navigator.gpu||recoveredGPU||recoveryModel)nodes.backend.value='wasm';
 if(recoveryModel){nodes.modelType.value='base';explainBackend(modelName(recoveryModel)+'で処理中にページが止まったため、Base＋CPUを選びました。');}
 else if(recoveredGPU)explainBackend('前回はGPUで処理中にページが止まりました。続きから始めるとCPUで再開します。');
 const backendLabel=b=>b==='wasm'?'CPU（WASM）':'GPU（WebGPU）';
-const modelBytes={tiny:98514970,base:145200000,small:190085487,kotoba:537587006,reazon:169180699};
+const modelBytes={tiny:98514970,base:145200000,small:190085487,kotoba:537587006,reazon:169180699,basegap:59707625};
 const sizeText=n=>!Number.isFinite(n)?'不明':n>=1e9?(n/1e9).toFixed(2)+' GB':(n/1e6).toFixed(2)+' MB';
 const videoMeta=()=>({name:input?.name,size:input?.size,duration:info?.durationSeconds,fingerprint:key});
 function memoryText(e,history=[]){
@@ -164,7 +167,7 @@ async function setupOffline(){
 }
 void setupOffline();
 function refresh(){
- const busy=!!active;nodes.file.disabled=busy;reselect.disabled=busy;nodes.modelType.disabled=busy;nodes.model.disabled=busy||!isSecureContext;nodes.backend.disabled=busy;
+ const busy=!!active;prepareVoiceBase.disabled=busy||!isSecureContext;nodes.file.disabled=busy;reselect.disabled=busy;nodes.modelType.disabled=busy;nodes.model.disabled=busy||!isSecureContext;nodes.backend.disabled=busy;
  nodes.transcribe.disabled=nodes.measure.disabled=busy||!info||typeof AudioDecoder!=='function';
  nodes.previewLoad.disabled=busy||!input;
  nodes.audioCheck.disabled=busy||!input||typeof AudioDecoder!=='function';
@@ -211,6 +214,15 @@ function peek(t){
  nodes.preview.currentTime=Math.max(0,t-.55);void nodes.preview.play().catch(()=>{});
  nodes.preview.scrollIntoView({block:'nearest',behavior:'smooth'});
 }
+function listenOriginal(t){
+ if(!t||!input||!info||active)return;
+ $('seamReason').textContent=t.reason||'元の声を再生します。';$('seamReason').hidden=false;
+ releasePreview();nodes.extracted.pause();nodes.exportAudio.pause();
+ if(!seamPanel.open)seamPanel.showModal();
+ // No cut list for this audition: the voice itself must be heard even
+ // if its marker was tapped and is now excluded from the export.
+ seam.play(input,[],[t.start,t.end],info.durationSeconds);
+}
 function cutSeconds([a,b,,lo,hi]){return [lo??seconds(a),hi??seconds(b)];}
 function intersect(x,y){return Math.max(x[0],y[0])<Math.min(x[1],y[1]);}
 function ranges(list){
@@ -235,6 +247,7 @@ async function fromHistory(older,newer){
 }
 function playSeam(d){
  if(!input||!info||active||!d)return;
+ $('seamReason').hidden=true;$('seamReason').textContent='';
  releasePreview();nodes.extracted.pause();nodes.exportAudio.pause();
  if(!seamPanel.open)seamPanel.showModal();
  seam.play(input,ranges(state.cuts.map(cutSeconds)),[d.start,d.end],info.durationSeconds);
@@ -284,8 +297,23 @@ function paintEditor(){
  if(baseTokenRows!==state.base||state.base.length!==tokenCache.baseCount){
   baseTokenRows=state.base;tokenCache=transcriptTokens(state.base,info.durationSeconds);tokenCache.baseCount=state.base.length;
  }
- currentTokens=markTokens(tokenCache,state.autoMarkers||[],state.cuts,cutSeconds);
+ const coverage=state.voiceCoverage;
+ const extra=(coverage?.recovered||[]).map((w,i)=>({...w,id:'rescued15-'+i+'-'+w.start.toFixed(3)}));
+ const markers=coverageMarkers(coverage?.holes,coverage?.acoustic);
+ for(const [i,q] of (coverage?.acoustic||[]).entries()){
+  const match=markers.findIndex(t=>spanOverlap([t.start,t.end],[q.startSeconds,q.endSeconds])>=.12);
+  if(match>=0&&Math.abs(markers[match].start-q.startSeconds)<.15&&Math.abs(markers[match].end-q.endSeconds)<.15)continue;
+  markers.push({id:'echo15-'+i,text:'（音が似た言い直し候補）',start:q.startSeconds,end:q.endSeconds,gap:true,reviewHint:true,reason:q.reason});
+ }
+ currentTokens=markTokens([...tokenCache,...extra,...markers],state.autoMarkers||[],state.cuts,cutSeconds);
  editor.render(currentTokens,{remainingOnly:remainingOnly.checked});
+ voiceCoverage.hidden=!coverage;
+ if(coverage){
+  const percentage=coverage.ratio==null?'声区間なし':(100*coverage.ratio).toFixed(1)+'%';
+  voiceCoverage.textContent='声のうち文字になった割合（推定） '+percentage+' ／ 文字なしの声 '+coverage.holes.length+'か所'
+    +(coverage.scanMode==='音量のみ'?' ／ 音量だけで推定':'')
+    +(coverage.baseSkipped||coverage.errors?.length?' ／ 一部の読み直しは完了していません。':'');
+ }
  const speech=state.cuts.filter(q=>q[5]?.layer==='speech'),yellow=speech.filter(q=>q[5].level==='review').length;
  const silence=state.cuts.filter(q=>q[5]?.layer==='silence');
  autoSummary.hidden=!state.autoReady;
@@ -369,8 +397,16 @@ nodes.file.onchange=()=>void task(async signal=>{
  const fingerprintKey=await fingerprint(file);
  const found=await read('p:'+fingerprintKey);
  info=next;input=file;key=fingerprintKey;state=found?.version===1?found:initState();migrateLayers(state);layerFrameGrid=null;df=await localFolder(key);undo=[];redoStack=[];remainingOnly.checked=false;keepGap.value=String(state.keepGap??.30);
- const resumeBase=sameInterruptedFile(file,fingerprintKey,next.durationSeconds);
- if(resumeBase){
+ const oldVideo=priorJob?.video, sameFingerprint=!!oldVideo?.fingerprint&&oldVideo.fingerprint===fingerprintKey;
+ const interruptedCoverage=sameFingerprint&&lastAsrEvent?.phase?.startsWith('取りこぼしを');
+ const resumeBase=!interruptedCoverage&&sameInterruptedFile(file,fingerprintKey,next.durationSeconds);
+ if(sameFingerprint&&lastAsrEvent?.model==='basegap')state.voiceFix={...state.voiceFix,skipBase:true};
+ if(interruptedCoverage&&lastAsrEvent?.model==='reazon')state.voiceFix={...state.voiceFix,skipReazon:true};
+ if(sameFingerprint&&lastAsrEvent?.model==='vad')state.voiceForceEnergy=true;
+ if(interruptedCoverage){
+  resumeShown=true;nodes.modelType.value=state.model||'reazon';await store();
+  explainBackend('文字起こし済みの部分は残しました。中断した再確認を飛ばして続けられます。');
+ }else if(resumeBase){
   resumeShown=true;
   nodes.modelType.value='base';nodes.backend.value='wasm';
   if(state.asrRevision===ASR_REVISION&&state.model===recoveryModel&&(state.firstAt<next.durationSeconds||!state.groups?.length)){
@@ -410,6 +446,74 @@ nodes.model.onclick=()=>void task(async signal=>logTask(signal,async()=>{
   note('文字起こしモデルを準備しました。');
  }finally{signal.removeEventListener('abort',stop);asr.close();}
 }));
+prepareVoiceBase.onclick=()=>void task(signal=>logTask(signal,async()=>{
+ await readyForAuto(signal,'basegap');
+ if(state){if(state.voiceFix)state.voiceFix.skipBase=false;if(state.voiceCoverage?.errors?.length||state.voiceCoverage?.baseSkipped)state.voiceCoverage=null;await store();paint();}
+ note('声の再確認用Baseを準備しました。');
+}));
+const coverageVersion=3;
+function primaryWords(){return state.base.flatMap(g=>g.words||[]);}
+function combinedWords(){return [...primaryWords(),...(state.voiceCoverage?.recovered||[])].sort((a,b)=>a.start-b.start||a.end-b.end);}
+async function scanSpeechCoverage(pcm,end,signal,{ephemeral=false}={}){
+ const saved=!ephemeral&&state.voiceScan;
+ if(saved?.version===coverageVersion&&Math.abs(saved.end-end)<.00001)return saved;
+ const options={pcm,end,rms:state.rms,peaks:state.peaks,signal,onProgress:r=>{
+  progress(.24+.07*r.at/r.total);
+  if(Number.isFinite(r.wasmBytes))journal.record('声の範囲を調べる',{model:'vad',chunk:Math.ceil(r.at/8),totalChunks:Math.ceil(r.total/8),wasmBytes:r.wasmBytes});
+ }};
+ note('音量とVADで声の範囲を調べています…');
+ journal.record('声の範囲を調べる',{model:'vad',estimatedBytes:3*1024**2});
+ let result;
+ if(!ephemeral&&state.voiceForceEnergy){
+  const voice=estimateVoice({rms:state.rms,peaks:state.peaks,duration:end});
+  result={voice,windows:coverageWindows(voice,state.rms,end),mode:'音量のみ'};
+ }else result=await voiceSweep(options);
+ const scan={version:coverageVersion,end,...result};
+ if(!ephemeral){state.voiceScan=scan;await store();}
+ return scan;
+}
+async function finishCoverage(pcm,scan,end,signal,skipReazon){
+ if(state.voiceCoverage?.version===coverageVersion)return;
+ const checkpoint=state.voiceFix??(state.voiceFix={});
+ note('声があるのに文字にならなかった区間を調べています…');
+ journal.record('声と文字の時刻を照合');
+ const results=await fillCoverage({pcm,voice:scan.voice,words:primaryWords(),duration:end,signal,checkpoint,
+  scanMode:scan.mode,skipBase:!!checkpoint.skipBase,skipReazon:!!skipReazon||!!checkpoint.skipReazon,persist:async()=>{await store();},
+  onProgress(e){
+   if(e.phase==='download'){note('取りこぼし確認用の無料モデルを端末に保存しています…');return;}
+   const detail=modelName(e.model)+'。'+fmt(e.span.l)+'〜'+fmt(e.span.r);
+   const phase=e.model==='basegap'?'取りこぼしをBaseで確認':'取りこぼしをReazonSpeechで読み直す';
+   journal.record(phase,{model:e.model,chunk:e.at+1,totalChunks:e.total,detail,wasmBytes:e.wasmBytes});
+   if(Number.isFinite(e.wasmBytes)){nodes.memory.hidden=false;nodes.memory.textContent=memoryText({wasmBytes:e.wasmBytes});}
+   note(phase+' '+(e.at+1)+'／'+e.total);progress(.91+.08*(e.at/Math.max(1,e.total)));
+  }});
+ safeSignal();
+ let acoustic=[],acousticError=false;
+ if(results.holes.length&&scan.voice.length>1){
+  try{
+   journal.record('音の似かたを調べる');note('隣り合う声の似かたを調べています…');
+   const {detectAcousticRetakes}=await import('./acoustic-retake.mjs');
+   acoustic=await detectAcousticRetakes({
+    voice:scan.voice,words:[...primaryWords(),...results.recovered],signal,
+    readPcm:(a,b)=>readMono16(pcm,Math.max(0,a),Math.min(end,b))
+   });
+  }catch(e){if(signal.aborted)throw e;acousticError=true;}
+ }
+ safeSignal();
+ state.voiceCoverage={...results,version:coverageVersion,acoustic,acousticError};
+ for(const g of (state.groups||[])){
+  const added=results.recovered.filter(w=>spanOverlap([w.start,w.end],[g.start,g.end])>.016&&!duplicateIn(w,g.second_words||[]));
+  if(added.length){
+   g.second_words=[...(g.second_words||[]),...added].sort((a,b)=>a.start-b.start||a.end-b.end);
+   g.second=g.second_words.map(x=>x.text).join('');
+  }
+ }
+ if(results.holes.length&&state.cuts.some(q=>q[5]?.auto&&results.holes.some(h=>spanOverlap(cutSeconds(q),[h.start,h.end])>.012))){
+  const adjusted=await combined(state.autoLayers,signal);
+  safeSignal();invalidateOutput();saveLayerResult(adjusted);
+ }
+ await store();paint();
+}
 function median(a){const b=[...a].sort((x,y)=>x-y);return b.length?b[Math.floor(b.length*.5)]:0;}
 function analysis(){
  const ordered=[...state.rms].sort((a,b)=>a-b);
@@ -578,7 +682,9 @@ async function transcribe(signal,measure=false){
  }
  try{
   const pcm=await monoOnDisk(end,signal);
+  const scan=await scanSpeechCoverage(pcm,end,signal,{ephemeral:measure});
   gate=buildSpeechGate(state.rms,state.peaks,end);
+  if(!gate.length&&scan.voice.length)gate=scan.voice;
   if(!gate.length){
    const message='声のある区間を見つけられませんでした。「取り出した音声を聞く」で元の音を確認してください。';
    if(measure){nodes.measurement.hidden=false;nodes.measurement.textContent=message;}
@@ -588,11 +694,15 @@ async function transcribe(signal,measure=false){
    throw Error('このモデルはまだ端末にありません。「初回：無料モデルを準備する」を押してください。');
   if(!measure&&state.base?.length&&(state.model!==model||state.asrRevision!==ASR_REVISION)){
    if(!window.confirm('新しい設定で文字起こしをやり直します。保存したカットは残ります。前の文字起こしと未採用の候補は置き換わります。続けますか？'))return false;
-   Object.assign(state,{model:null,firstAt:0,secondAt:0,base:[],groups:[],secondary:[],secondaryDisplay:[],suggestions:[],plan:null,detectInfo:null,asrOrigin:null});
+   Object.assign(state,{model:null,firstAt:0,secondAt:0,base:[],groups:[],secondary:[],secondaryDisplay:[],suggestions:[],plan:null,detectInfo:null,asrOrigin:null,voiceCoverage:null,voiceFix:null,voiceWindowMode:null});
    await store();paint();
   }
   loadSegments(!measure);
-  const windows=planContextWindows(gate,state.rms,end);
+  if(!measure&&!state.voiceWindowMode){
+   state.voiceWindowMode=state.firstAt>0?'legacy':'overlap-v15';await store();
+  }
+  const windows=(measure||state.voiceWindowMode==='overlap-v15')&&scan.windows.length?scan.windows:planContextWindows(gate,state.rms,end);
+  let previousTail=primaryWords().slice(-20);
   if(measure){
    const preview=[];
    for(const [k,w] of windows.entries()){
@@ -606,11 +716,16 @@ async function transcribe(signal,measure=false){
    else if(cpuFallback)explainBackend('GPUからCPUに切り替えて完了しました。');return;
   }
   for(const [k,w] of windows.entries()){
-   safeSignal();if(w.b<=state.firstAt+.00001)continue;
+   safeSignal();if((w.r??w.b)<=state.firstAt+.00001)continue;
    const packet=await contextSegment(pcm,{...w,phase:'1回目の文字起こし',chunk:k+1,totalChunks:windows.length});
-   safeSignal();state.model=model;state.asrRevision=ASR_REVISION;state.base.push({start:w.a,end:w.b,text:packet.text,words:packet.words,needsReview:packet.needsReview});
+   safeSignal();
+   const owned=ownWindowWords(packet.words,w,previousTail);
+   previousTail=[...previousTail,...owned].slice(-20);
+   const text=Number.isFinite(w.l)?owned.map(x=>x.text).join('').trim():packet.text;
+   state.model=model;state.asrRevision=ASR_REVISION;
+   state.base.push({start:w.l??w.a,end:w.r??w.b,text,words:owned,needsReview:packet.needsReview});
    addSegment({label:'1回目',pass:1,start:w.a,end:w.b,text:packet.text,needsReview:packet.needsReview,annotationOnly:packet.annotationOnly});
-   state.firstAt=w.b;await store();progress(.24+.37*w.b/end);
+   state.firstAt=w.r??w.b;await store();progress(.31+.30*w.b/end);
   }
   state.firstAt=end;
   if(!state.plan){
@@ -618,20 +733,23 @@ async function transcribe(signal,measure=false){
    journal.record('声のまとまりを調べる');
    note('声のまとまりを調べています。');
    const det=await import('./detect.mjs');
-   state.plan={...await det.planSpeech({analysis:analysis(),originalWords:state.base.flatMap(g=>g.words).filter(w=>!w.needsReview),signal}),
-    method:useIsolated()?'blocks-v1':'context-v8'};
+   state.plan={...await det.planSpeech({analysis:analysis(),originalWords:combinedWords().filter(w=>!w.needsReview),signal}),
+    method:useIsolated()?'blocks-v15':'context-v8'};
    state.secondary=[];state.secondaryDisplay=[];state.secondAt=0;await store();
   }
   const {groups,work,voice,quiet}=state.plan;
-  const isolated=state.plan.method==='blocks-v1';
-  const second=isolated?independentSecond(work,end):work.length?planContextWindows(gate,state.rms,end,{target:12}):[];
+  const bounded=state.plan.method==='blocks-v15',isolated=bounded||state.plan.method==='blocks-v1';
+  const second=isolated?(bounded?boundedSecond(independentSecond(work,end),end,state.rms):independentSecond(work,end)):work.length?planContextWindows(gate,state.rms,end,{target:12}):[];
   for(let k=state.secondAt;k<second.length;k++){
    safeSignal();
    const w=second[k];
    const packet=await contextSegment(pcm,{...w,phase:'2回目の文字起こし',chunk:k+1,totalChunks:second.length,
     pad:isolated?w.pad:Math.min(.35,Math.max(0,(25-w.b+w.a)/2)),pass:2,independent:isolated});
    safeSignal();
-   if(isolated)state.secondary.push({i:w.i,j:w.j,s:w.s,z:w.z,words:packet.words,text:packet.text,needsReview:packet.needsReview});
+   if(isolated){
+    const picked=Number.isFinite(w.l)?ownWindowWords(packet.words,w,state.secondary.at(-1)?.words?.slice(-12)??[]):packet.words;
+    state.secondary.push({i:w.i,j:w.j,inner:w.inner,s:w.s,z:w.z,words:picked,text:Number.isFinite(w.l)?picked.map(x=>x.text).join(''):packet.text,needsReview:packet.needsReview});
+   }
    else state.secondary.push(...collectContextWords(work,packet.words,w.a,w.b,packet.needsReview));
    state.secondaryDisplay.push({s:w.a,z:w.b,text:packet.text,needsReview:packet.needsReview});
    addSegment({label:'2回目',pass:2,start:w.a,end:w.b,text:packet.text,needsReview:packet.needsReview,annotationOnly:packet.annotationOnly});
@@ -640,7 +758,7 @@ async function transcribe(signal,measure=false){
   await closeAsr();
   const offsets=[];
   for(const q of state.secondary){
-   if(q.needsReview||q.j!==0||q.z-q.s<=.25||q.z-q.s>=8)continue;
+   if(q.needsReview||q.j!==0||q.inner>0||q.z-q.s<=.25||q.z-q.s>=8)continue;
    const first=q.words.find(w=>w.start>=q.s-.30);
    const delta=q.s-(first?.start??Infinity);
    if(first?.timed&&delta>=-.08&&delta<=.30)offsets.push(delta);
@@ -656,6 +774,7 @@ async function transcribe(signal,measure=false){
   }
   state.groups=ready;state.detectInfo={voice,quiet,voiceThreshold:voice,quietThreshold:quiet,offset};
   await store();
+  await finishCoverage(pcm,scan,end,signal,failedModel==='reazon'||state.asrOrigin==='reazon');
   note('文字起こしが終わりました。'+(capped||flagged?'不安定な区間は聞き直してください。':'「言い直し候補を探す」へ進めます。'));
  if(failedModel)explainBackend(modelName(failedModel)+'が止まった区間から、Base＋CPUで続けて完了しました。');
    else if(cpuFallback)explainBackend('GPUからCPUに切り替えて完了しました。');paint();return true;
@@ -680,7 +799,7 @@ nodes.redo.onclick=()=>void task(async signal=>{
  if(!input||!state?.base?.length)return;
  if(!await (await import('./asr.mjs')).cachedASR(nodes.modelType.value))throw Error('先に「初回：無料モデルを準備する」を押してください。');
  if(!window.confirm('この動画の文字起こしと未採用の候補をやり直します。保存したカットは残ります。続けますか？'))return;
- Object.assign(state,{model:null,firstAt:0,secondAt:0,base:[],groups:[],secondary:[],secondaryDisplay:[],suggestions:[],plan:null,detectInfo:null,asrOrigin:null});
+ Object.assign(state,{model:null,firstAt:0,secondAt:0,base:[],groups:[],secondary:[],secondaryDisplay:[],suggestions:[],plan:null,detectInfo:null,asrOrigin:null,voiceCoverage:null,voiceFix:null,voiceWindowMode:null});
  await store();paint();loadSegments(false);
  await logTask(signal,()=>transcribe(signal));
 });
@@ -691,7 +810,8 @@ function audioLevels(){
 }
 function remainingAudio(){
  const {rms,peaks}=audioLevels();
- return makeQuietCheck(rms,peaks||[],{noAudio:!info.tracks?.some(t=>t.type==='soun')});
+ const quiet=makeQuietCheck(rms,peaks||[],{noAudio:!info.tracks?.some(t=>t.type==='soun')});
+ return span=>!(state.voiceCoverage?.holes||[]).some(q=>spanOverlap(span,[q.start,q.end])>.012)&&quiet(span);
 }
 async function scanVolume(signal){
  const duration=info.durationSeconds,existing=audioLevels();
@@ -719,7 +839,7 @@ async function combined(layers,signal,skipRepair=false){
    if(count<2_000_000)layerFrameGrid=Float64Array.from({length:count+1},(_,i)=>Math.min(duration,i/fps));
   }
  }
- const overrides=[...(state.autoKeep||[]),...(state.suggestions||[]).filter(q=>q.done==='keep').map(q=>[seconds(q.a),seconds(q.b)])];
+ const overrides=[...(state.voiceCoverage?.holes||[]).map(q=>[q.start,q.end]),...(state.autoKeep||[]),...(state.suggestions||[]).filter(q=>q.done==='keep').map(q=>[seconds(q.a),seconds(q.b)])];
  const result=combineLayers({manual,layers,overrides,duration,grid:skipRepair?null:layerFrameGrid,
   isQuiet:remainingAudio(),decode:cutSeconds,encode:cutRecord});
  return result;
@@ -767,7 +887,7 @@ async function readyForAuto(signal,model=nodes.modelType.value){
 autoCut.onclick=()=>void task(signal=>logTask(signal,async()=>{
  if(!input||!info)return;
  const model=nodes.modelType.value;
- const done=state.asrRevision===ASR_REVISION&&state.model===model&&state.detectInfo&&state.base?.length&&state.firstAt>=info.durationSeconds-.001;
+ const done=state.asrRevision===ASR_REVISION&&state.model===model&&state.detectInfo&&state.base?.length&&state.firstAt>=info.durationSeconds-.001&&state.voiceCoverage?.version===coverageVersion;
  if(!done){
   await readyForAuto(signal);
   if(!await transcribe(signal))return;
@@ -780,7 +900,7 @@ autoCut.onclick=()=>void task(signal=>logTask(signal,async()=>{
   try{
    const mod=await import('./detect.mjs'),pcm=await decodeToDisk(signal);
    const found=await mod.detectCandidates({analysis:analysis(),groups:state.groups,
-    words:state.groups.flatMap(g=>g.second_words||[]),originalWords:state.base.flatMap(g=>g.words),pcm,signal,info:state.detectInfo,
+    words:state.groups.flatMap(g=>g.second_words||[]),originalWords:combinedWords(),pcm,signal,info:state.detectInfo,
     onProgress:p=>{if(Number.isFinite(p?.fraction))progress(p.fraction);}});
    candidates=found.candidates||[];
   }catch(e){
@@ -789,12 +909,16 @@ autoCut.onclick=()=>void task(signal=>logTask(signal,async()=>{
   }
  }
  safeSignal();
+ candidates.push(...(state.voiceCoverage?.recovered||[]).filter(w=>w.filler).map((w,i)=>({
+  id:'basegap-filler-'+i,a:frame(w.start),b:Math.max(frame(w.start)+1,frame(w.end)),
+  startSeconds:w.start,endSeconds:w.end,type:'フィラー',confidence:'review',reason:w.reason
+ })));
  const uncertain=(state.secondary||[]).filter(q=>q.needsReview).map(q=>[frame(q.s),frame(q.z)]);
  const seen=new Map((state.suggestions||[]).filter(q=>q.done==='keep').map(q=>[q.id,q]));
  candidates=candidates.filter(q=>!seen.has(q.id)).map(q=>uncertain.some(r=>intersect(r,[q.a,q.b]))?{
    ...q,confidence:'review',reason:[q.reason,'2回目の文字起こしが不安定だった区間です'].filter(Boolean).join('。')
  }:q);
- const auto=buildAutoCuts({duration:info.durationSeconds,rms:state.rms,peaks:state.peaks,words:state.base.flatMap(x=>x.words),
+ const auto=buildAutoCuts({duration:info.durationSeconds,rms:state.rms,peaks:state.peaks,words:combinedWords(),
    groups:state.groups,candidates,fps:info.fps||30,includeSilence:false});
  const result=await applyLayer('speech',auto,signal);
  note((limited?'詳しい候補検出を開けなかったため、文字から分かる範囲で処理しました。':'言い直し・フィラーのカットを適用しました。')+'全文で削る・戻すを調整できます。'+result);
@@ -809,7 +933,7 @@ nodes.find.onclick=()=>void task(async signal=>{
   return g.second_words.some(w=>w.needsReview)?{...g,second_words,second:second_words.map(w=>w.text).join('')}:g;
  });
  const {candidates}=await mod.detectCandidates({analysis:a,groups:safeGroups,
-   words:safeGroups.flatMap(g=>g.second_words),originalWords:state.base.flatMap(g=>g.words).filter(w=>!w.needsReview),pcm,signal,info:state.detectInfo,
+   words:safeGroups.flatMap(g=>g.second_words),originalWords:combinedWords().filter(w=>!w.needsReview),pcm,signal,info:state.detectInfo,
    onProgress:p=>{if(Number.isFinite(p?.fraction))progress(p.fraction);}});
  safeSignal();
  rememberUndo();

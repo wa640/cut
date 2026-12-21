@@ -52,5 +52,15 @@
   "./reazon-worker.js",
   "./vendor-reazon/sherpa-onnx-asr.js",
   "./vendor-reazon/sherpa-onnx-wasm-main-vad-asr.js",
-  "./vendor-reazon/sherpa-onnx-wasm-main-vad-asr.wasm"
+  "./vendor-reazon/sherpa-onnx-wasm-main-vad-asr.wasm",
+  "./coverage.mjs",
+  "./coverage-flow.mjs",
+  "./acoustic-retake.mjs",
+  "./vad.mjs",
+  "./vad-engine.mjs",
+  "./vad-worker.mjs",
+  "./silero-vad-v6.2.3.onnx",
+  "./vendor-vad/ort.wasm.min.mjs",
+  "./vendor-vad/ort-wasm-simd-threaded.mjs",
+  "./vendor-vad/ort-wasm-simd-threaded.wasm"
 ]

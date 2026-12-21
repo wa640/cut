@@ -130,12 +130,12 @@ const transcribe = async (data, id) => {
       active=model;activeBackend='wasm';
       return {model,backend:'wasm',bytes:spec.bytes,cached:!missing.length};
     }
-    if(model==='small'){
+    if(model==='small'||model==='basegap'){
       if(recognizer||compact)throw Error('別のモデルを開く前に処理を終了してください。');
       runtimeMemoryPages=15000;
       progress(id,{phase:'prepare',status:'runtime',model,backend:'wasm'});
       const {openSmall}=await import('./small-cpu.mjs');
-      const file='ggml-small-q5_1.bin';
+      const file=model==='basegap'?'ggml-base-q5_1.bin':'ggml-small-q5_1.bin';
       progress(id,{phase:'prepare',status:'session',model,backend:'wasm'});
       compact=await openSmall(await cache.match(modelURL(spec,file)),spec.files[file],
         wasmBytes=>progress(id,{phase:'memory',wasmBytes,jsHeapBytes:null}));
@@ -308,7 +308,7 @@ self.addEventListener('message',({data})=>{
       const smallRun=runtimeMemoryPages===15000&&(data.action==='init'||data.action==='infer')&&e?.code!=='ASR_JA_PROMPT';
       if(activeReazon&&(data.action==='init'||data.action==='infer'))postMessage({id,
         error:'ReazonSpeechで処理を続けられませんでした。詳細：'+String(e?.message||e).slice(0,450),code:'ASR_REAZON'});
-      else if(smallRun)postMessage({id,error:'Smallで処理を続けられませんでした（WASMの上限：937.5 MiB）。詳細：'+String(e?.message||e).slice(0,500),code:'ASR_SMALL_LIMIT'});
+      else if(smallRun)postMessage({id,error:(active==='basegap'||data.options?.model==='basegap'?'声の再確認用Base':'Small')+'で処理を続けられませんでした（WASM上限：937.5 MiB）。詳細：'+String(e?.message||e).slice(0,500),code:'ASR_SMALL_LIMIT'});
       else postMessage({id,error:e?.message||String(e),code:e?.code||''});
     }
   });

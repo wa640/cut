@@ -71,10 +71,10 @@ export function mountTextEdit(root,{onEdit,onPreview,onHold=onPreview}){
  };
  return {render(tokens,{remainingOnly=false}={}){
   const next=tokens.filter(t=>!remainingOnly||!t.cut);
-  if(next.length&&next.length===data.length&&next.every((t,i)=>t.id===data[i].id&&t.text===data[i].text&&!!t.gap===!!data[i].gap)){
+  if(next.length&&next.length===data.length&&next.every((t,i)=>t.id===data[i].id&&t.text===data[i].text&&!!t.gap===!!data[i].gap&&!!t.reviewHint===!!data[i].reviewHint)){
    for(const [i,t] of next.entries()){
     if(t.cut===data[i].cut&&t.level===data[i].level)continue;
-    const b=buttons[i],kind=t.cut?(t.level==='review'?'迷う・削る':'削る'):'残す';
+    const b=buttons[i],kind=t.cut?(t.level==='review'?'迷う・削る':'削る'):t.reviewHint?'候補・残す':'残す';
     b.classList.toggle('touch-cut',!!t.cut);b.classList.toggle('touch-review',t.cut&&t.level==='review');
     b.setAttribute('aria-pressed',String(!!t.cut));b.setAttribute('aria-label',(t.text||'間')+'：'+kind);
     b.title=kind+'・'+t.start.toFixed(2)+'秒';
@@ -90,8 +90,8 @@ export function mountTextEdit(root,{onEdit,onPreview,onHold=onPreview}){
   const frag=d.createDocumentFragment();let iFocus=slot(focusId);if(iFocus<0)iFocus=0;
   for(const [i,t] of data.entries()){
    const b=make('button','touch-word',t.text||'（間）');b.type='button';b.dataset.touchIndex=String(i);b.tabIndex=i===iFocus?0:-1;
-   const kind=t.cut?(t.level==='review'?'迷う・削る':'削る'):'残す';
-   b.classList.toggle('touch-gap',!!t.gap);b.classList.toggle('touch-cut',!!t.cut);b.classList.toggle('touch-review',t.cut&&t.level==='review');
+   const kind=t.cut?(t.level==='review'?'迷う・削る':'削る'):t.reviewHint?'候補・残す':'残す';
+   b.classList.toggle('touch-gap',!!t.gap);b.classList.toggle('touch-untranscribed',!!t.untranscribed);b.classList.toggle('touch-hint',!!t.reviewHint);b.classList.toggle('touch-cut',!!t.cut);b.classList.toggle('touch-review',t.cut&&t.level==='review');
    b.setAttribute('aria-pressed',String(!!t.cut));b.setAttribute('aria-label',(t.text||'間')+'：'+kind);b.title=Number.isFinite(t.start)?kind+'・'+t.start.toFixed(2)+'秒':kind;
    frag.append(b);buttons.push(b);
   }

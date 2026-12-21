@@ -41,3 +41,7 @@ progress{width:100%;height:1rem}
 
 #whyDialog{width:min(90vw,32rem);border:1px solid var(--line);border-radius:.85rem;color:var(--ink)}
 #whyDialog::backdrop{background:#1816309e}
+
+.voice-coverage{padding:.65rem .9rem;border-left:3px solid var(--ink);background:#f3f5ff}
+.touch-word.touch-untranscribed:not(.touch-cut){font-size:.83em;background:#f4f4f8;border:1px dashed #7b7b91}
+.touch-word.touch-hint:not(.touch-cut){font-size:.85em;background:#fff0b2;border:1px solid #916900;color:#553b00}
