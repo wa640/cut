@@ -1,3 +1,4 @@
+import {mountPhotoTests} from './photo-tests.mjs';
 import {repairShortKeeps,makeQuietCheck,invertRanges,mergeKeeps,isShortKeep,expandKeep,shortKeepSummary} from './short-keeps.mjs';
 import {mountTextEdit} from './text-edit.mjs';
 import {createCutPreview} from './cut-preview.mjs';
@@ -17,6 +18,8 @@ let input=null, key='', info=null, df=null, state=null, active=null, playback=nu
 let rows=[],audioURL=null,exportAudioSeconds=0,redoStack=[],sharingOutput=null;
 const autoCut=$('autoCut'),autoSummary=$('autoSummary'),keepGap=$('keepGap'),redoEdit=$('redoEdit'),clearAuto=$('clearAuto'),remainingOnly=$('remainingOnly');
 const seamPanel=$('seamPanel'),seamVideo=$('seamVideo'),seamStatus=$('seamStatus');
+const photoTests=mountPhotoTests({source:()=>input,folder:()=>df,run:task,isBusy:()=>!!active,message:msg});
+$('photoCancel').onclick=()=>{if(photoTests.cancel())active?.abort();};
 const seam=createCutPreview(seamVideo,{onStatus:text=>{seamStatus.textContent=text;}});
 function closeSeam(){seam.close();if(seamPanel.open)seamPanel.close();}
 $('closeSeam').onclick=closeSeam;seamPanel.addEventListener('close',()=>{if(!seamPanel.open)seam.close();});
@@ -26,7 +29,7 @@ let currentTokens=[],baseTokenRows=null,tokenCache=[];
 function clearOutput(){
  closeSeam();
  resetExportStatus();
- output=null;exportAudioSeconds=0;
+ output=null;exportAudioSeconds=0;$('exportCompare').replaceChildren();
  nodes.exportAudio.pause();nodes.exportAudio.removeAttribute('src');nodes.exportAudio.load();
  nodes.exportAudio.hidden=true;nodes.exportAudioInfo.hidden=true;$('exportFormat').hidden=true;
  if(downloadable){URL.revokeObjectURL(downloadable);downloadable=null;}
@@ -148,7 +151,7 @@ function refresh(){
  remainingOnly.disabled=busy||!currentTokens.length;nodes.cancel.hidden=!busy;
  nodes.cut.disabled=busy||!info;nodes.undo.disabled=busy||!undo.length;nodes.cancel.disabled=!busy;
  nodes.share.hidden=!output;nodes.share.disabled=busy||!output||sharingOutput===output;
- nodes.exportListen.disabled=busy||!output||!exportAudioSeconds;
+ nodes.exportListen.disabled=busy||!output||!exportAudioSeconds;photoTests.update();
 }
 refresh();
 nodes.backend.onchange=()=>{try{localStorage.setItem(ASR_PREF+'-backend',nodes.backend.value)}catch{}explainBackend('');refresh();};
@@ -336,7 +339,7 @@ nodes.file.onchange=()=>void task(async signal=>{
  await save('last',key);
  recovery.hidden=true;
  releasePreview();clearAudioCheck();nodes.measurement.hidden=true;loadSegments(true);
- clearOutput();
+ clearOutput();photoTests.reset();
  nodes.current.textContent=file.name+' ／ '+sizeText(file.size)+' ／ '+fmt(info.durationSeconds)+(found?' ／ 続きの作業を復元':'');
  note(found?'続きから作業できます。':'元の動画は変更しません。');
  paint();
@@ -835,6 +838,16 @@ async function exportMovie(signal){
  const details=(short?'\n'+short+'。保存した編集はそのままです。':'')+(adjustment?'\n'+(adjustment.maxShift>0?'書き出し時だけ位置を調整（最大 '+adjustment.maxShift.toFixed(3)+'秒）。保存した編集はそのままです。':'書き出し時の結合：')+'\n'+adjustment.labels.join('\n'):'');
  reportExport('書き出しました。'+(audio.hasAudio?'「書き出し結果の音声を聞く」で確認できます。':'元動画に音声がないため、映像のみです。')+details,'done');
  void shareOutput(true);
+ const before=input,after=output;
+ void (async()=>{
+   try{
+     const {inspectMov,renderMovComparison}=await import('./mov-compare.mjs');
+     const src=await inspectMov(before),dst=await inspectMov(after);
+     if(input===before&&output===after)renderMovComparison($('exportCompare'),[{label:'元の動画',info:src},{label:'通常出力',info:dst}]);
+   }catch(e){
+     if(input===before&&output===after)$('exportCompare').textContent='構造比較を表示できません：'+msg(e);
+   }
+ })();
 }
 nodes.exportListen.onclick=()=>{
  if(!downloadable||!exportAudioSeconds)return;

@@ -108,7 +108,9 @@ function scanTrack(b,x,movie){
   const md=boxes(b,mdia.q,mdia.e),h=one(md,'hdlr'),m=one(md,'mdhd'),minf=one(md,'minf');
   limits(h.e-h.q,12,'トラック種類');
   const handler=str(b,h.q+8);
-  if(!['vide','soun','meta','tmcd'].includes(handler))fail('未対応のトラックを含みます：'+handler);
+  // Ancillary tracks won't be written. Do not interpret their codec, edits,
+  // data refs or sample tables as if they were A/V tracks.
+  if(!['vide','soun'].includes(handler))return {handler};
   const tc=clock(b,tk),mc=clock(b,m);
   const edits=origEdits(b,ed,tc.duration||movie.duration);
   const mi=boxes(b,minf.q,minf.e),di=one(mi,'dinf'),dr=one(boxes(b,di.q,di.e),'dref');
@@ -314,8 +316,8 @@ function lower(sorted,v){
   while(a<b){const m=(a+b)>>1;if(sorted[m].pts<v)a=m+1;else b=m;}
   return a;
 }
-async function plan(file,keepSeconds,signal){
-  const x=await inspect(file,signal),t=x.tracks.find(z=>z.handler==='vide');
+async function plan(file,keepSeconds,signal,index=null){
+  const x=index??await inspect(file,signal),t=x.tracks.find(z=>z.handler==='vide');
   exactOne(t);
   if(t.edits.length!==1||t.edits[0].media<0)fail('元動画に複数の編集や空白がある場合は書き出せません。');
   const rs=normalized(keepSeconds,x,'exact'),packets=packetsFor(x,t),pts=[...packets].sort((a,b)=>a.pts-b.pts),spec=nalSpec(x,t);
@@ -443,7 +445,9 @@ function patchedTrack(x,t,stbl,mediaLength,movieLength,edits,mediaScale){
     tk[h.q+3] |= 3; // enabled + in movie (retain original remaining flags).
     d.setUint16(volumeAt,0x0100);
   }
-  return box('trak',join([tk,makeEdts(edits,[]),media,...t.children.filter(z=>['udta'].includes(z.type)).map(z=>from(b,z))]));
+  // Track references and user data can describe removed camera tracks or
+  // original capture ranges. Do not copy them into the shortened timeline.
+  return box('trak',join([tk,...(edits?[makeEdts(edits,[])]:[]),media]));
 }
 function aacPackets(x,t){
   const stsd=one(t.tables,'stsd'),entries=boxes(x.b,stsd.q+8,stsd.e);
@@ -534,7 +538,7 @@ export async function inspectExportAudio(file,{signal}={}){
   return {...structure,hasAudio:true,durationSeconds:visible/x.movie.scale,encodedSeconds:a.length/at.mc.scale,
     samples:a.packets.length,channels:a.channels,sampleRate:a.sampleRate,mediaTimescale:at.mc.scale,edits:at.edits.length};
 }
-function rebuildTable(stsd,packets,isVideo,mediaOffset=0,wideOffsets=false){
+function rebuildTable(stsd,packets,isVideo,mediaOffset=0,wideOffsets=false,signed=false){
   const chunks=[],sz=new Uint8Array(12+4*packets.length),d=view(sz);d.setUint32(8,packets.length);
   packets.forEach((p,i)=>{
     d.setUint32(12+4*i,p.size);const old=chunks.at(-1);
@@ -543,19 +547,59 @@ function rebuildTable(stsd,packets,isVideo,mediaOffset=0,wideOffsets=false){
   });
   const stsc=[];chunks.forEach((c,i)=>{if(c.count!==chunks[i-1]?.count)stsc.push([i+1,c.count]);});
   return box('stbl',join([stsd,tableOut('stts',8,rle(packets.map(p=>p.duration)),two),
-    ...(isVideo?[tableOut('ctts',8,rle(packets.map(p=>p.comp)),two),
+    ...(isVideo?[tableOut('ctts',8,rle(packets.map(p=>p.comp)),two,signed?1:0),
+      ...(signed?[compositionShift(packets)]:[]),
       tableOut('stss',4,packets.flatMap((p,i)=>p.sync?[i+1]:[]),(d,o,n)=>d.setUint32(o,n)),
       box('sdtp',join([new Uint8Array(4),Uint8Array.from(packets,p=>p.dep|| (p.sync?32:16))]))]:[]),
     tableOut('stsc',12,stsc,(d,o,[a,b])=>{two(d,o,[a,b]);d.setUint32(o+8,1);}),box('stsz',sz),
     wideOffsets?tableOut('co64',8,chunks,(d,o,p)=>d.setBigUint64(o,BigInt(p.offset)+BigInt(mediaOffset)))
       :tableOut('stco',4,chunks,(d,o,p)=>{const offset=p.offset+mediaOffset;if(offset>0xffffffff)fail('チャンク位置が32ビットの範囲を超えています。');d.setUint32(o,offset);})]));
 }
-export async function remuxMov(file,keepSeconds,writable,{signal,onProgress=()=>{},allowPostroll=false}={}){
+// For an unedited timeline, keep B-frame display order without pasting a
+// positive composition bias (which would add a black lead-in without elst).
+function compositionShift(packets){
+  let min=0,max=0,start=Infinity,end=-Infinity,dts=0;
+  for(const p of packets){
+    min=Math.min(min,p.comp);max=Math.max(max,p.comp);
+    start=Math.min(start,dts+p.comp);end=Math.max(end,dts+p.comp+p.duration);dts+=p.duration;
+  }
+  const b=new Uint8Array(24),d=view(b);
+  [-min,min,max,start,end].forEach((v,i)=>d.setInt32(4+4*i,v));
+  return box('cslg',b);
+}
+function sampleDescription(x,t,withoutDV){
+  const stsd=one(t.tables,'stsd');
+  if(!withoutDV)return from(x.b,stsd);
+  const [e]=boxes(x.b,stsd.q+8,stsd.e);
+  if(!['hvc1','hev1','dvhe','dvh1'].includes(e.type))return from(x.b,stsd);
+  const prefix=x.b.subarray(e.q,e.q+78);
+  const tail=[];
+  let p=e.q+78;
+  while(p<e.e){
+    if(e.e-p<8&&x.b.subarray(p,e.e).every(n=>n===0)){tail.push(x.b.subarray(p,e.e));break;}
+    const z=head(x.b,p,e.e,false);p=z.e;
+    if(!['dvcC','dvvC'].includes(z.type))tail.push(from(x.b,z));
+  }
+  return box('stsd',join([x.b.subarray(stsd.q,stsd.q+8),
+    box(({dvh1:'hvc1',dvhe:'hev1'})[e.type]??e.type,join([prefix,...tail]))]));
+}
+
+export async function remuxMov(file,keepSeconds,writable,options={}){
+  return writeMovie(file,keepSeconds,writable,options);
+}
+async function writeMovie(file,keepSeconds,writable,{signal,onProgress=()=>{},allowPostroll=false,
+  prepared=null,plain=false,dropAudio=false,withoutDV=false,forceEdits=false}={}){
   try{
-    const p=await plan(file,keepSeconds,signal);
+    const p=prepared??await plan(file,keepSeconds,signal);
     const {x,t,segments,ranges,packetCount,postrollSamples,prerollSamples,videoBytes,residual}=p;
     if(postrollSamples&&!allowPostroll)fail('この切り方には終点より後の映像フレームが必要です。書き出しを止めました。該当する終点：'+residual.filter(r=>r.postrollSamples).slice(0,8).map(r=>ranges[r.interval][1].toFixed(3)+'秒').join('、'));
-    const audio=audioPlan(p,signal);
+    // Plain diagnostics make all reference pictures visible, including each
+    // segment's independently decodable lead-in. Copy aligned audio too.
+    const plainSpans=plain?segments.map(s=>s.refs.reduce(([a,b],f)=>[
+      Math.min(a,f.pts),Math.max(b,f.pts+f.duration)], [Infinity,-Infinity])):null;
+    const audioTrack=x.tracks.find(q=>q.handler==='soun');
+    const audio=dropAudio?null:(plain&&audioTrack?{at:audioTrack,...planAudio(x,audioTrack,plainSpans.map(([a,b])=>[
+      a-t.edits[0].media,b-t.edits[0].media]),t.mc.scale,signal)}:audioPlan(p,signal));
     // Spell out the QuickTime brand rather than inheriting MP4-only brands
     // from an input that might not itself be in a .mov container.
     const brand=box('ftyp',Uint8Array.of(0x71,0x74,0x20,0x20,0,0,0,0,0x71,0x74,0x20,0x20));
@@ -565,32 +609,53 @@ export async function remuxMov(file,keepSeconds,writable,{signal,onProgress=()=>
     const mv=from(x.b,x.mvhd).slice();view(mv).setUint32(x.mvhd.q-x.mvhd.p+(x.movie.v?20:12),ms);
     const localHeader=head(mv,0,mv.length);
     // With no hidden pictures, concatenate the presentation clocks directly.
-    const continuous=!prerollSamples&&!postrollSamples;
+    const continuous=!plain&&!prerollSamples&&!postrollSamples;
     let mo=16+brand.length,vdts=0,vend=0,visible=0,minComp=0;
     for(const s of segments){
       let min=Infinity,max=-Infinity;
       for(const p of s.refs){min=Math.min(min,p.pts);max=Math.max(max,p.pts+p.duration);}
-      const shift=continuous?visible-s.p0:Math.max(vdts-s.refs[0].dts,vend-Math.min(min,s.p0));
-      const duration=s.p1-s.p0,media=shift+s.p0;
+      const shift=plain?visible-min:continuous?visible-s.p0:Math.max(vdts-s.refs[0].dts,vend-Math.min(min,s.p0));
+      const duration=plain?max-min:s.p1-s.p0,media=shift+s.p0;
       if(duration<=0)fail('残す範囲が正しくありません。');
       edits.push({duration,media});visible+=duration;vend=shift+Math.max(max,s.p1);
       for(const p of s.refs){
         const comp=p.pts+shift-vdts;
         minComp=Math.min(minComp,comp);
-        vp.push({...p,comp,out:mo});mo+=p.size;vdts+=p.duration;
+        vp.push({...p,comp});vdts+=p.duration;
       }
     }
-    if(minComp<0){for(const p of vp)p.comp-=minComp;for(const e of edits)e.media-=minComp;vend-=minComp;}
-    if(continuous)edits.splice(0,edits.length,{duration:visible,media:edits[0].media});
-    if(vp.some(p=>p.comp<0||p.comp>0x7fffffff))fail('映像の表示時刻を安全に保存できません。');
-    if(audio)for(const p of audio.packets){ap.push({...p,out:mo});mo+=p.size;}
-    const stsd=from(x.b,one(t.tables,'stsd'));
+    if(!plain&&minComp<0){for(const p of vp)p.comp-=minComp;for(const e of edits)e.media-=minComp;vend-=minComp;}
+    if(continuous&&!forceEdits)edits.splice(0,edits.length,{duration:visible,media:edits[0].media});
+    if(vp.some(p=>p.comp<(plain?-0x80000000:0)||p.comp>0x7fffffff))fail('映像の表示時刻を安全に保存できません。');
+    if(audio)for(const p of audio.packets)ap.push({...p});
+    // Use time-interleaved, self-contained chunks, not one whole video run
+    // followed by a whole audio run. Packet bytes are untouched.
+    const ordered=[];
+    let i=0,j=0,vt=0,at=0;
+    while(i<vp.length||j<ap.length){
+      const video=j>=ap.length||(i<vp.length&&vt/ms<=at/audio.scale);
+      const list=video?vp:ap, start=video?vt:at, scale=video?ms:audio.scale;
+      let pos=video?i:j, tick=start;
+      do{
+        const p=list[pos++];p.out=mo;ordered.push(p);mo+=p.size;tick+=p.duration;
+      }while(pos<list.length&&tick-start<scale/2);
+      if(video){i=pos;vt=tick;}else{j=pos;at=tick;}
+    }
+    const stsd=sampleDescription(x,t,withoutDV);
+    const plainVideoDuration=Math.max(vdts,vend);
+    const plainAudioMovie=audio?rescale(audio.length,audio.scale,ms):0;
+    const movieLength=plain?Math.max(plainVideoDuration,plainAudioMovie):visible;
     function makeMoov(mediaOffset,wideOffsets){
-      const tracks=[patchedTrack(x,t,rebuildTable(stsd,vp,true,mediaOffset,wideOffsets),Math.max(vdts,vend),visible,edits,ms)];
-      if(audio)tracks.push(patchedTrack(x,audio.at,rebuildTable(audio.stsd,ap,false,mediaOffset,wideOffsets),audio.length,visible,audio.edits,audio.scale));
-      // Drop ancillary capture/timed metadata tracks; keep the A/V sample
-      // descriptions, track matrix and optional track user metadata intact.
-      return box('moov',join([durationBox(mv,localHeader,visible),...tracks]));
+      const tracks=[patchedTrack(x,t,rebuildTable(stsd,vp,true,mediaOffset,wideOffsets,plain&&minComp<0),
+        plainVideoDuration,plain?plainVideoDuration:visible,plain?null:edits,ms)];
+      if(audio)tracks.push(patchedTrack(x,audio.at,rebuildTable(audio.stsd,ap,false,mediaOffset,wideOffsets),
+        audio.length,plain?plainAudioMovie:visible,plain?null:audio.edits,audio.scale));
+      // Reset nextTrackID to match retained track IDs, not omitted camera tracks.
+      const mvhd=durationBox(mv,localHeader,movieLength),d=view(mvhd);
+      const ids=[t,...(audio?[audio.at]:[])].map(z=>view(x.b).getUint32(z.tk.q+(x.b[z.tk.q]===1?20:12)));
+      const next=Math.max(...ids)+1;
+      if(next<=0xffffffff)d.setUint32(mvhd.length-4,next);
+      return box('moov',join([mvhd,...tracks]));
     }
     // `out` assumes 16 bytes before the media payload. That is either
     // wide + a normal mdat header (as on iPhone), or an extended mdat.
@@ -616,8 +681,48 @@ export async function remuxMov(file,keepSeconds,writable,{signal,onProgress=()=>
         while(at<end){const next=Math.min(end,at+4*1024*1024);await write(await load(source,at,next));at=next;}
       }
     }
-    await savePackets(vp,file);if(audio)await savePackets(ap,file);
+    await savePackets(ordered,file);
     await writable.close();
-    return {durationSeconds:visible/ms,keepSeconds:ranges,bytes:total,sourceVideoSamples:packetCount,outputVideoSamples:vp.length,prerollSamples,postrollSamples,videoBytes,residual};
+    return {durationSeconds:movieLength/ms,keepSeconds:ranges,bytes:total,sourceVideoSamples:packetCount,outputVideoSamples:vp.length,prerollSamples,postrollSamples,videoBytes,residual};
   }catch(e){if(writable.abort)try{await writable.abort()}catch{}throw e;}
+}
+
+/** Test plans use the same origin and decode-boundary checks for A/B/C and D/E. */
+export async function preparePhotoTests(file,{signal}={}){
+  const x=await inspect(file,signal);
+  const limit=Math.min(x.movie.duration/x.movie.scale,10);
+  const frames=Float64Array.from(x.frames,v=>v/x.movie.scale);
+  const safe=async (ranges)=>{
+    const p=await plan(file,ranges,signal,x);
+    if(!p.postrollSamples)return p;
+    const adjusted=p.ranges.map(v=>v.slice());
+    for(const r of p.residual){
+      if(!r.postrollSamples)continue;
+      const k=r.interval,[a,b]=adjusted[k];
+      if(r.safeEarlierEnd!==null&&r.safeEarlierEnd-a>.16)adjusted[k][1]=r.safeEarlierEnd;
+      else if(r.safeLaterEnd!==null&&r.safeLaterEnd-b<=.5)adjusted[k][1]=r.safeLaterEnd;
+      else fail('この位置の前後のコマがつながりません。');
+    }
+    const result=await plan(file,adjusted,signal,x);
+    if(result.postrollSamples||result.segments.length!==ranges.length)fail('安全な検証用の切れ目がありません。');
+    return result;
+  };
+  const base=await safe([[0,limit]]);
+  let splice=null,issue='短すぎるか、独立して再生できる2区間を作れません。';
+  if(frames.length>=8&&limit>=.8){
+    for(const [a,b,c] of [[.22,.43,.76],[.19,.46,.9],[.25,.55,.97],[.2,.67,.95],[.29,.6,1]]){
+      try{const p=await safe([[0,limit*a],[limit*b,limit*c]]);if(p.segments.length===2){
+        splice=p;if(p.prerollSamples)break;
+      }}catch(e){done(signal);issue=e.message;}
+    }
+  }
+  return {
+    sourceHasAudio:x.tracks.some(t=>t.handler==='soun'),hasSplice:!!splice,issue,
+    write(variant,writable,{onProgress}={}){
+      const first=['A','B','C'].includes(variant), p=first?base:splice;
+      if(!p||!['A','B','C','D','E'].includes(variant))fail(issue);
+      return writeMovie(file,p.ranges,writable,{signal,onProgress,prepared:p,
+        plain:variant!=='D',withoutDV:variant==='B',dropAudio:variant==='C',forceEdits:variant==='D'});
+    }
+  };
 }
