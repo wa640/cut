@@ -1,4 +1,3 @@
-import {mountPhotoTests} from './photo-tests.mjs';
 import {repairShortKeeps,makeQuietCheck,invertRanges,mergeKeeps,isShortKeep,expandKeep,shortKeepSummary} from './short-keeps.mjs';
 import {mountTextEdit} from './text-edit.mjs';
 import {createCutPreview} from './cut-preview.mjs';
@@ -18,8 +17,10 @@ let input=null, key='', info=null, df=null, state=null, active=null, playback=nu
 let rows=[],audioURL=null,exportAudioSeconds=0,redoStack=[],sharingOutput=null;
 const autoCut=$('autoCut'),autoSummary=$('autoSummary'),keepGap=$('keepGap'),redoEdit=$('redoEdit'),clearAuto=$('clearAuto'),remainingOnly=$('remainingOnly');
 const seamPanel=$('seamPanel'),seamVideo=$('seamVideo'),seamStatus=$('seamStatus');
-const photoTests=mountPhotoTests({source:()=>input,folder:()=>df,run:task,isBusy:()=>!!active,message:msg});
-$('photoCancel').onclick=()=>{if(photoTests.cancel())active?.abort();};
+const keepRecordingDate=$('keepRecordingDate');
+const EXPORT_DATE_PREF='silencecut-keep-recording-date';
+try{keepRecordingDate.checked=localStorage.getItem(EXPORT_DATE_PREF)==='1';}catch{}
+keepRecordingDate.onchange=()=>{try{localStorage.setItem(EXPORT_DATE_PREF,keepRecordingDate.checked?'1':'0');}catch{}};
 const seam=createCutPreview(seamVideo,{onStatus:text=>{seamStatus.textContent=text;}});
 function closeSeam(){seam.close();if(seamPanel.open)seamPanel.close();}
 $('closeSeam').onclick=closeSeam;seamPanel.addEventListener('close',()=>{if(!seamPanel.open)seam.close();});
@@ -151,7 +152,7 @@ function refresh(){
  remainingOnly.disabled=busy||!currentTokens.length;nodes.cancel.hidden=!busy;
  nodes.cut.disabled=busy||!info;nodes.undo.disabled=busy||!undo.length;nodes.cancel.disabled=!busy;
  nodes.share.hidden=!output;nodes.share.disabled=busy||!output||sharingOutput===output;
- nodes.exportListen.disabled=busy||!output||!exportAudioSeconds;photoTests.update();
+ nodes.exportListen.disabled=busy||!output||!exportAudioSeconds;keepRecordingDate.disabled=busy;
 }
 refresh();
 nodes.backend.onchange=()=>{try{localStorage.setItem(ASR_PREF+'-backend',nodes.backend.value)}catch{}explainBackend('');refresh();};
@@ -339,7 +340,7 @@ nodes.file.onchange=()=>void task(async signal=>{
  await save('last',key);
  recovery.hidden=true;
  releasePreview();clearAudioCheck();nodes.measurement.hidden=true;loadSegments(true);
- clearOutput();photoTests.reset();
+ clearOutput();
  nodes.current.textContent=file.name+' ／ '+sizeText(file.size)+' ／ '+fmt(info.durationSeconds)+(found?' ／ 続きの作業を復元':'');
  note(found?'続きから作業できます。':'元の動画は変更しません。');
  paint();
@@ -814,12 +815,12 @@ async function exportMovie(signal){
   throw Error('空き容量が足りません。このiPadの空き容量を増やしてから試してください。');
  const title=input.name.replace(/\.[A-Za-z0-9]+$/,'').replace(/[\\/:]/g,'_').slice(0,95);
  const name=title+'_間カット_MOV再構成.mov';
- let handle, stream;
+ let handle, stream, dateInfo;
  try{
   safeSignal();
   reportExport(plan.sourceHasAudio?'書き出し中… 映像と元のAAC音声を、そのままコピーしています。':'書き出し中… 元動画に音声がないため、映像だけをコピーしています。');
   ({handle,stream}=await writer(df,name));
-  await remuxMov(input,keep,stream,{signal,onProgress:p=>{exportBar.value=p;}});
+  dateInfo=await remuxMov(input,keep,stream,{signal,keepRecordingDate:keepRecordingDate.checked,onProgress:p=>{exportBar.value=p;}});
  }catch(e){await stream?.abort(e).catch(()=>{});throw e;}
  const written=await handle.getFile();
  const audio=await inspectExportAudio(written,{signal});
@@ -830,7 +831,7 @@ async function exportMovie(signal){
    :'音声トラック：なし（元動画にもありません） ／ 再生時間：0秒 ／ サンプル数：0';
  nodes.exportAudioInfo.hidden=false;
  $('exportFormat').hidden=false;
- $('exportFormatText').textContent='MOV / video/quicktime。'+(audio.layout||'')+'。映像の編集区間 '+(audio.videoEdits??'不明')+'件、音声の編集区間 '+(audio.edits??0)+'件。';
+ $('exportFormatText').textContent='MOV / video/quicktime。'+(audio.layout||'')+'。映像の編集区間 '+(audio.videoEdits??'不明')+'件、音声の編集区間 '+(audio.edits??0)+'件。 '+(dateInfo.exportDate?'動画の日時：'+dateInfo.exportDate:'動画の日時：元の撮影日時');
  output=new File([written],written.name,{type:'video/quicktime'});
  downloadable=URL.createObjectURL(output);
  nodes.download.href=downloadable;nodes.download.download=name;nodes.download.hidden=false;

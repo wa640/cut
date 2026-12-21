@@ -41,6 +41,6 @@
   "./text-edit.mjs",
   "./text-edit.css",
   "./audio-check.mjs",
-  "./photo-tests.mjs",
-  "./mov-compare.mjs"
+  "./mov-compare.mjs",
+  "./mov-date.mjs"
 ]
