@@ -6,6 +6,8 @@
   "./assets.json",
   "./app.mjs",
   "./primary-transcript.mjs",
+  "./primary-context.mjs",
+  "./morph-cuts.mjs",
   "./repeated-start.mjs",
   "./audio.mjs",
   "./mov.mjs",

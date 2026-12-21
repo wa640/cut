@@ -61,7 +61,11 @@ else:
     for item in candidates:
         item["startSeconds"]=item["a"]/fps
         item["endSeconds"]=item["b"]/fps
-    result={"candidates":candidates,"audit":audit}
+    # Tokenize the unedited first transcript; the detector's second pass must
+    # not silently supply a different spelling or different word boundaries.
+    from janome.tokenizer import Tokenizer
+    morphs=list(Tokenizer(mmap=True).tokenize("".join(str(w.get("text","")) for w in base),wakati=True))
+    result={"candidates":candidates,"audit":audit,"morphs":morphs}
 json.dumps(result,ensure_ascii=False,allow_nan=False,separators=(",",":"))
 `;
 self.onmessage = async ({data}) => {

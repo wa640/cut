@@ -1,3 +1,5 @@
+import {paddedRegion,ownedPrimary,sparsePrimaryRegions,repairPrimary,primaryBlocks,anchorLeading,seamOverlap,compactRepeats,corroboratedSingleton} from './primary-context.mjs';
+import {morphSpans,connectorRetakes,fitMorphCut,splitMorphs,wholeExportKeeps,orphanMorphKeeps} from './morph-cuts.mjs';
 import {insertTranscriptExtras} from './primary-transcript.mjs';
 import {repeatedStarts} from './repeated-start.mjs';
 import {coverageMarkers,boundedSecond,estimateVoice,coverageWindows,ownWindowWords,spanOverlap} from './coverage.mjs';
@@ -367,7 +369,7 @@ function paint(){
   const row=element('div');row.className='row';
   row.append(button('前後を聴く',()=>peek(seconds(s.a))),button('この候補を削る',async()=>{
    if(active)return;
-   rememberUndo();s.done='cut';state.cuts.push([s.a,s.b,s.removeText||s.type]);await store();paint();refresh();
+   rememberUndo();s.done='cut';state.cuts.push(cutRecord(s.startSeconds??seconds(s.a),s.endSeconds??seconds(s.b),s.removeText||s.type));await store();paint();refresh();
   }),button('残す',async()=>{
    if(active)return;
    rememberUndo();s.done='keep';await store();paint();refresh();
@@ -402,7 +404,7 @@ nodes.file.onchange=()=>void task(async signal=>{
  const hasOldOverlappingText=state.voiceWindowMode==='overlap-v15';
  if(hasOldRetries||hasOldOverlappingText||state.voiceFix&&state.voiceFix.schema!==coverageVersion){
   state.voiceFix={schema:coverageVersion};state.voiceCoverage=null;
-  if([3,16].includes(state.voiceScan?.version))state.voiceScan.version=coverageVersion;
+  if([3,16,17].includes(state.voiceScan?.version))state.voiceScan.version=coverageVersion;
  }
  if(hasOldRetries||hasOldOverlappingText){
   // Discard v15-generated speech cuts and merged second-pass output. Keep
@@ -472,8 +474,8 @@ prepareVoiceBase.onclick=()=>void task(signal=>logTask(signal,async()=>{
  if(state){if(state.voiceFix)state.voiceFix.skipBase=false;if(state.voiceCoverage?.errors?.length||state.voiceCoverage?.baseSkipped)state.voiceCoverage=null;await store();paint();}
  note('声の再確認用Baseを準備しました。');
 }));
-const coverageVersion=17;
-const PRIMARY_MODE='v14-source-v17';
+const coverageVersion=18;
+const PRIMARY_MODE='padded-v18';
 function primaryWords(){return state.base.flatMap(g=>g.words||[]);}
 // Read-back insertions are for the transcript and hand editing only. The
 // ANCHOR12 candidate engine must not use them as evidence for an auto cut.
@@ -692,11 +694,18 @@ async function transcribe(signal,measure=false){
  }
  async function contextSegment(pcm,opts){
   const {a,b,pad=0,independent=false}=opts;
-  const q=await one(pcm,opts);
+  const expansion=model==='reazon'&&(opts.pass??1)===1?paddedRegion(a,b,end):{a,b};
+  const q=await one(pcm,{...opts,...expansion});
   if(q.tokenBudgetReached)capped++;
   const review=!!(q.needsReview||q.tokenBudgetReached);
-  if(review)flagged++;
-  return {...q,needsReview:review,words:rowsAt(q,independent?a-pad:a,independent?b+pad:b).map(w=>review?{...w,needsReview:true,timed:false}:w)};
+  const isMain=(opts.pass??1)===1&&model==='reazon'&&!opts.repair;
+  const source=isMain?anchorLeading(rowsAt(q,expansion.a,expansion.b),expansion.a,opts.ownL??a,opts.tail?.at(-1)):null;
+  const owned=isMain
+    ?ownedPrimary(source,opts.ownL??a,opts.ownR??b,[],(opts.ownR??b)>=end-.00001)
+    :rowsAt(q,independent?a-pad:a,independent?b+pad:b);
+  const overlap=isMain?seamOverlap(opts.tail??[],owned,opts.ownL??a):0;
+  return {...q,overlap,text:(opts.pass??1)===1&&model==='reazon'&&!opts.repair?owned.map(w=>w.text).join(''):q.text,
+   needsReview:review,words:owned.map(w=>review?{...w,needsReview:true,timed:false}:w)};
  }
  try{
   const pcm=await monoOnDisk(end,signal);
@@ -712,18 +721,21 @@ async function transcribe(signal,measure=false){
    throw Error('このモデルはまだ端末にありません。「初回：無料モデルを準備する」を押してください。');
   if(!measure&&state.base?.length&&(state.model!==model||state.asrRevision!==ASR_REVISION)){
    if(!window.confirm('新しい設定で文字起こしをやり直します。保存したカットは残ります。前の文字起こしと未採用の候補は置き換わります。続けますか？'))return false;
-   Object.assign(state,{model:null,firstAt:0,secondAt:0,base:[],groups:[],secondary:[],secondaryDisplay:[],suggestions:[],plan:null,detectInfo:null,asrOrigin:null,voiceCoverage:null,voiceFix:null,voiceWindowMode:null});
+   Object.assign(state,{model:null,firstAt:0,secondAt:0,base:[],groups:[],secondary:[],secondaryDisplay:[],suggestions:[],plan:null,detectInfo:null,asrOrigin:null,primaryRefined18:false,morphSpans18:null,voiceCoverage:null,voiceFix:null,voiceWindowMode:null});
    await store();paint();
   }
   if(!measure&&state.voiceWindowMode!==PRIMARY_MODE){
    // Old saved text may have come from v15 overlap or a fallback engine.
-   // On the next transcription, rebuild it with exactly the v14 main path.
+   // Rebuild previously saved ASR once with the owned, padded main path.
    Object.assign(state,{firstAt:0,secondAt:0,base:[],secondary:[],secondaryDisplay:[],groups:[],
-    voiceCoverage:null,voiceFix:state.voiceFix?.schema===coverageVersion?state.voiceFix:null,asrOrigin:null,plan:null,detectInfo:null,voiceWindowMode:PRIMARY_MODE});
+    voiceCoverage:null,voiceFix:state.voiceFix?.schema===coverageVersion?state.voiceFix:null,asrOrigin:null,primaryRefined18:false,morphSpans18:null,plan:null,detectInfo:null,voiceWindowMode:PRIMARY_MODE});
    await store();
   }
   loadSegments(!measure);
-  const windows=planContextWindows(gate,state.rms,end);
+  const layout=planContextWindows(gate,state.rms,end);
+  const windows=layout.map((w,i)=>({...w,ownL:i?(layout[i-1].b+w.a)/2:0,
+    ownR:i+1<layout.length?(w.b+layout[i+1].a)/2:end}));
+  let tail=primaryWords().slice(-12);
   if(measure){
    const preview=[];
    for(const [k,w] of windows.entries()){
@@ -738,13 +750,64 @@ async function transcribe(signal,measure=false){
   }
   for(const [k,w] of windows.entries()){
    safeSignal();if(w.b<=state.firstAt+.00001)continue;
-   const packet=await contextSegment(pcm,{...w,phase:'1回目の文字起こし',chunk:k+1,totalChunks:windows.length});
+   const packet=await contextSegment(pcm,{...w,tail,phase:'1回目の文字起こし',chunk:k+1,totalChunks:windows.length});
    safeSignal();state.model=model;state.asrRevision=ASR_REVISION;
+   if(packet.overlap&&state.base.at(-1)?.words?.length>=packet.overlap){
+    const left=state.base.at(-1);left.words=left.words.slice(0,-packet.overlap);left.text=left.words.map(w=>w.text).join('');
+    tail=tail.slice(0,-packet.overlap);
+   }
+   tail=[...tail,...packet.words].slice(-12);
    state.base.push({start:w.a,end:w.b,text:packet.text,words:packet.words,needsReview:packet.needsReview});
    addSegment({label:'1回目',pass:1,start:w.a,end:w.b,text:packet.text,needsReview:packet.needsReview,annotationOnly:packet.annotationOnly});
    state.firstAt=w.b;await store();progress(.31+.30*w.b/end);
   }
   state.firstAt=end;
+  if(model==='reazon'&&!state.primaryRefined18&&!measure){
+   const initialWords=primaryWords();
+   const missing=sparsePrimaryRegions(scan.voice,initialWords,end).map(([a,b])=>{
+    const lead=scan.voice.findLast(v=>v[1]<=a+.006&&v[0]<a-.13);
+    if(lead&&lead[1]-lead[0]<.43&&a-lead[1]<=.26&&
+       !initialWords.some(w=>(w.start+w.end)*.5>=lead[0]-.08&&(w.start+w.end)*.5<=lead[1]+.08))a=lead[0];
+    return {span:[a,b],head:false};
+   });
+   const edges=windows.flatMap((w,i)=>{
+    if(!i||w.a-windows[i-1].b<.45)return [];
+    const first=scan.voice.find(v=>v[1]>w.a&&v[0]>=w.a-.16&&v[0]<=w.a+.55);
+    if(!first||first[1]-first[0]<.72)return [];
+    return [{span:first,head:true}];
+   });
+   const briefHeads=scan.voice.flatMap(([a,b],i)=>{
+    const prior=scan.voice[i-1],next=scan.voice[i+1];
+    if(!prior||!next||b-a<.14||b-a>.34||a-prior[1]<.62||next[0]-b>.85||
+       initialWords.some(w=>(w.start+w.end)*.5>=a-.14&&(w.start+w.end)*.5<=b+.12))return [];
+    if(!initialWords.some(w=>(w.start+w.end)*.5>=next[0]-.19&&(w.start+w.end)*.5<=next[0]+.45))return [];
+    if(missing.some(x=>x.span[0]<=b&&x.span[1]>=a))return [];
+    return [{span:[a,next[1]],head:true,briefStart:Math.max(0,prior[0]-.12)}];
+   }).slice(0,Math.max(1,Math.ceil(end/86)));
+   const islands=[...edges,...missing,...briefHeads];
+   let full=primaryWords();
+   for(const [i,{span,head,briefStart}] of islands.entries()){
+    const [a,b]=span,previous=scan.voice.findLast(v=>v[1]<=a+.006&&v[0]<a-.2);
+    const weakLead=!previous||a-previous[1]>.19;
+    const shadow={a:briefStart??Math.max(0,a-(head?.72:1.16)),b:Math.min(end,b+(briefStart!=null?.28:head?.10:3.18))};
+    const q=await contextSegment(pcm,{...shadow,phase:'最初の文字起こしの抜けを照合',chunk:i+1,totalChunks:islands.length,repair:true});
+    safeSignal();if(!q.needsReview&&model==='reazon')full=repairPrimary(full,q.words,span,{head,weakLead});
+   }
+   const compact=compactRepeats(full).slice(0,Math.max(1,Math.ceil(end/90)));
+   for(const [i,hit] of compact.entries()){
+    const opts={phase:'文字のつなぎを照合',chunk:i+1,totalChunks:compact.length,repair:true};
+    let single=0;
+    for(const [lo,hi] of [[1.80,1.85],[.80,1.95],[1.18,1.91]]){
+     const probe=await contextSegment(pcm,{...opts,a:Math.max(0,hit.start-lo),b:Math.min(end,hit.end+hi)});
+     safeSignal();
+     if(!probe.needsReview&&corroboratedSingleton(hit,probe))single++;
+     if(single>=2){hit.proven=true;break;}
+    }
+   }
+   for(const hit of compact.toReversed())if(hit.proven)full.splice(hit.i,hit.n);
+   if(full.length)state.base=primaryBlocks(state.base,full,end);
+   state.primaryRefined18=true;await store();loadSegments(true);
+  }
   if(!state.plan){
    await closeAsr();
    journal.record('声のまとまりを調べる');
@@ -816,7 +879,7 @@ nodes.redo.onclick=()=>void task(async signal=>{
  if(!input||!state?.base?.length)return;
  if(!await (await import('./asr.mjs')).cachedASR(nodes.modelType.value))throw Error('先に「初回：無料モデルを準備する」を押してください。');
  if(!window.confirm('この動画の文字起こしと未採用の候補をやり直します。保存したカットは残ります。続けますか？'))return;
- Object.assign(state,{model:null,firstAt:0,secondAt:0,base:[],groups:[],secondary:[],secondaryDisplay:[],suggestions:[],plan:null,detectInfo:null,asrOrigin:null,voiceCoverage:null,voiceFix:null,voiceWindowMode:null});
+ Object.assign(state,{model:null,firstAt:0,secondAt:0,base:[],groups:[],secondary:[],secondaryDisplay:[],suggestions:[],plan:null,detectInfo:null,asrOrigin:null,primaryRefined18:false,morphSpans18:null,voiceCoverage:null,voiceFix:null,voiceWindowMode:null});
  await store();paint();loadSegments(false);
  await logTask(signal,()=>transcribe(signal));
 });
@@ -860,6 +923,20 @@ async function combined(layers,signal,skipRepair=false){
  const overrides=[...(state.autoKeep||[]),...(state.suggestions||[]).filter(q=>q.done==='keep').map(q=>[seconds(q.a),seconds(q.b)])];
  const result=combineLayers({manual,layers,overrides,voiceHoles,duration,grid:skipRepair?null:layerFrameGrid,
   isQuiet:remainingAudio(),decode:cutSeconds,encode:cutRecord});
+ if(state.morphSpans18?.length){
+  result.cuts=result.cuts.flatMap(q=>{
+   if(!q[5]?.auto||q[5]?.layer!=='speech'||!splitMorphs([cutSeconds(q)],state.morphSpans18).length)return [q];
+   const [start,end]=cutSeconds(q),fix=fitMorphCut({start,end},state.morphSpans18,state.rms,skipRepair?null:layerFrameGrid);
+   // Do not grow into an explicit keep. Unsafe clipped pieces stay untouched.
+   return fix&&fix.start>=start-1e-6&&fix.end<=end+1e-6?[cutRecord(fix.start,fix.end,q[2],q[5])]:[];
+  });
+  const speech=result.cuts.filter(q=>q[5]?.auto&&q[5]?.layer==='speech');
+  for(const [a,b] of orphanMorphKeeps(speech.map(cutSeconds),state.morphSpans18)){
+   const adjacent=speech.filter(q=>Math.abs(cutSeconds(q)[0]-b)<.003||Math.abs(cutSeconds(q)[1]-a)<.003);
+   const restore=adjacent.sort((x,y)=>Math.abs(cutSeconds(x)[1]-cutSeconds(x)[0])-Math.abs(cutSeconds(y)[1]-cutSeconds(y)[0]))[0];
+   if(restore)result.cuts=result.cuts.filter(q=>q!==restore);
+  }
+ }
  return result;
 }
 function saveLayerResult(result){
@@ -913,7 +990,7 @@ autoCut.onclick=()=>void task(signal=>logTask(signal,async()=>{
  safeSignal();
  note('フィラー・言い直し・重複を調べています…');
  journal.record('自動カットの候補を調べる');
- let candidates=[],limited=false;
+ let candidates=[],limited=false,morphs=null;
  if(state.groups?.length){
   try{
    const mod=await import('./detect.mjs'),pcm=await decodeToDisk(signal);
@@ -921,6 +998,7 @@ autoCut.onclick=()=>void task(signal=>logTask(signal,async()=>{
     words:state.groups.flatMap(g=>g.second_words||[]),originalWords:combinedWords(),pcm,signal,info:state.detectInfo,
     onProgress:p=>{if(Number.isFinite(p?.fraction))progress(p.fraction);}});
    candidates=found.candidates||[];
+   morphs=morphSpans(primaryWords(),found.morphs);
   }catch(e){
    if(signal.aborted||e.name==='AbortError')throw e;
    limited=true;
@@ -936,10 +1014,16 @@ autoCut.onclick=()=>void task(signal=>logTask(signal,async()=>{
  }:q);
  const added=repeatCandidates().filter(q=>!seen.has(q.id));
  candidates.push(...added);
+ state.morphSpans18=morphs;
+ const grid=await (await import('./remux.mjs')).exportFrameGrid(input,{signal});
+ layerFrameGrid=grid;
+ const complete=connectorRetakes(morphs,state.rms,grid).filter(q=>!(state.autoKeep||[]).some(keep=>intersect(keep,[q.start,q.end])));
  const auto=buildAutoCuts({duration:info.durationSeconds,rms:state.rms,peaks:state.peaks,words:combinedWords(),
    groups:state.groups,candidates,fps:info.fps||30,includeSilence:false});
- const result=await applyLayer('speech',auto,signal);
- note((limited?'詳しい候補検出を開けなかったため、文字から分かる範囲で処理しました。':'言い直し・フィラーのカットを適用しました。')+'全文で削る・戻すを調整できます。'+result);
+ const safe=auto.filter(q=>!complete.some(x=>q.end>x.start-.16&&q.start<x.keepThrough+.025))
+   .map(q=>fitMorphCut(q,morphs,state.rms,grid)).filter(Boolean);
+ const result=await applyLayer('speech',[...safe,...complete],signal);
+ note((limited||!morphs?'語の境目を確認できなかったため、言い直し・フィラーのカットは適用しませんでした。':'言い直し・フィラーのカットを適用しました。')+'全文で削る・戻すを調整できます。'+result);
 }));
 function repeatCandidates(){
  return repeatedStarts(primaryWords(),state.groups||[],state.rms,{duration:info.durationSeconds,fps:info.fps||30});
@@ -953,13 +1037,20 @@ nodes.find.onclick=()=>void task(async signal=>{
   const second_words=g.second_words.filter(w=>!w.needsReview);
   return g.second_words.some(w=>w.needsReview)?{...g,second_words,second:second_words.map(w=>w.text).join('')}:g;
  });
- const {candidates}=await mod.detectCandidates({analysis:a,groups:safeGroups,
+ const {candidates,morphs:surfaces}=await mod.detectCandidates({analysis:a,groups:safeGroups,
    words:safeGroups.flatMap(g=>g.second_words),originalWords:combinedWords().filter(w=>!w.needsReview),pcm,signal,info:state.detectInfo,
    onProgress:p=>{if(Number.isFinite(p?.fraction))progress(p.fraction);}});
  safeSignal();
  rememberUndo();
  const decided=new Map(state.suggestions.filter(x=>x.done).map(q=>[q.id,q]));
- state.suggestions=[...candidates,...repeatCandidates()].filter(x=>!unreliable.some(q=>intersect(q,[x.a,x.b]))||decided.has(x.id)).map(x=>decided.get(x.id)||x).filter(x=>!state.cuts.some(q=>intersect(q,[x.a,x.b]))||!!x.done);
+ const lexical=morphSpans(primaryWords().filter(w=>!w.needsReview),surfaces);
+ const grid=await (await import('./remux.mjs')).exportFrameGrid(input,{signal});
+ const choices=[...candidates,...repeatCandidates()].flatMap(q=>{
+  if(q.type==='無音'||decided.has(q.id))return [q];
+  const fit=fitMorphCut({start:q.startSeconds??seconds(q.a),end:q.endSeconds??seconds(q.b)},lexical,state.rms,grid);
+  return fit?[{...q,a:frame(fit.start),b:frame(fit.end),startSeconds:fit.start,endSeconds:fit.end}]:[];
+ });
+ state.suggestions=choices.filter(x=>!unreliable.some(q=>intersect(q,[x.a,x.b]))||decided.has(x.id)).map(x=>decided.get(x.id)||x).filter(x=>!state.cuts.some(q=>intersect(q,[x.a,x.b]))||!!x.done);
  await store();note('候補 '+state.suggestions.filter(s=>!s.done).length+'件。聴いてから選んでください。');paint();
 });
 const exportStatus=$('exportStatus'),exportCancel=$('exportCancel'),exportBar=$('exportBar'),shareStatus=$('shareStatus');
@@ -1037,21 +1128,47 @@ async function exportMovie(signal){
  if(!keep.length)throw Error('残すところがありません。');
  const {inspectRemuxPlan,remuxMov,inspectExportAudio,exportFrameGrid}=await import('./remux.mjs');
  const grid=await exportFrameGrid(input,{signal}),quiet=remainingAudio();
- const first=repairShortKeeps(keep,grid,quiet);keep=first.keep;
+ const speechEdges=state.cuts.filter(q=>q[5]?.auto&&q[5]?.layer==='speech').map(cutSeconds);
+ const lexical=spans=>mergeKeeps(wholeExportKeeps(spans,state.morphSpans18,grid,speechEdges));
+ const first=repairShortKeeps(keep,grid,quiet);keep=lexical(first.keep);
  const repairs=first.events.slice(),protect=repairs.filter(x=>x.mode==='voice').map(x=>x.span);
  let plan=await inspectRemuxPlan(input,keep,{signal}),adjustment=null;safeSignal();
- for(let attempt=0;plan.postrollSamples&&attempt<4;attempt++){
+ const returnedLabels=[];
+ function returnUnsafeWordCuts(current){
+  const gaps=current.residual.filter(x=>x.postrollSamples).flatMap(r=>{
+   const align=current.keepSeconds,from=align[r.interval]?.[1],to=align[r.interval+1]?.[0]??info.durationSeconds;
+   if(!(to>from+.0001))return [];
+   const hit=state.cuts.filter(q=>spanOverlap(cutSeconds(q),[from,to])>.002);
+   if(!hit.length||hit.some(q=>!q[5]?.auto||q[5].layer!=='speech'))return [];
+   returnedLabels.push(...hit.map(q=>q[2]+'（'+fmt(cutSeconds(q)[0])+'）'));
+   return [[from,to]];
+  });
+  return gaps.length?lexical([...current.keepSeconds,...gaps]):null;
+ }
+ for(let attempt=0;plan.postrollSamples&&attempt<7;attempt++){
   const aligned=plan.keepSeconds.length===keep.length?keep:plan.keepSeconds;
   const choice=proposeAtSafeEnds(plan,aligned,state.cuts,info.durationSeconds,grid,quiet,protect);
-  if(!choice.keep)throw Error('削るはずの後ろのコマが必要で、0.5秒以内に安全な調整先がありません。\n'+choice.labels.join('\n')+'\n「2. 自動カットして全文で直す」でカット位置を調整してください。');
+  let fix=null;
+  if(choice.keep){
+   const fixed=repairShortKeeps(choice.keep,grid,span=>!protect.some(p=>intersect(p,span))&&quiet(span));
+   fix=lexical(fixed.keep);
+   const same=fix.length===keep.length&&fix.every(([a,b],i)=>Math.abs(a-keep[i][0])<.0001&&Math.abs(b-keep[i][1])<.0001);
+   if(same)fix=null;
+   else{
+    repairs.push(...choice.events,...fixed.events);
+    protect.push(...fixed.events.filter(x=>x.mode==='voice').map(x=>x.span));
+    adjustment={maxShift:Math.max(adjustment?.maxShift??0,choice.maxShift),labels:[...(adjustment?.labels??[]),...choice.labels]};
+   }
+  }
+  if(!fix)fix=returnUnsafeWordCuts(plan);
+  if(!fix)throw Error('削るはずの後ろのコマが必要で、安全な調整先がありません。\n'+choice.labels.join('\n')+'\n「2. 自動カットして全文で直す」でカット位置を調整してください。');
   reportExport('書き出し中… カット位置と短い区間を調整しています。');
-  const fixed=repairShortKeeps(choice.keep,grid,span=>!protect.some(p=>intersect(p,span))&&quiet(span));
-  repairs.push(...choice.events,...fixed.events);
-  protect.push(...fixed.events.filter(x=>x.mode==='voice').map(x=>x.span));
-  keep=fixed.keep;plan=await inspectRemuxPlan(input,keep,{signal});safeSignal();
-  adjustment={maxShift:Math.max(adjustment?.maxShift??0,choice.maxShift),labels:[...(adjustment?.labels??[]),...choice.labels]};
+  keep=fix;plan=await inspectRemuxPlan(input,keep,{signal});safeSignal();
  }
  if(plan.postrollSamples)throw Error('書き出しに必要な前後のコマを安全に確保できませんでした。保存済みの編集は変更していません。');
+ const safeAligned=lexical(plan.keepSeconds);
+ if(safeAligned.length!==plan.keepSeconds.length||safeAligned.some(([a,b],i)=>Math.abs(a-plan.keepSeconds[i][0])>1e-5||Math.abs(b-plan.keepSeconds[i][1])>1e-5))
+  throw Error('コマを合わせると語の途中で切れる箇所があるため、書き出しを止めました。黄色の区間を確認してください。');
  const estimate=await navigator.storage.estimate?.();
  // Export does not allocate decoded audio or depend on AudioEncoder.
  if(estimate?.quota&&estimate.quota-(estimate.usage||0)<plan.videoBytes+plan.audioBytes+16_000_000)
@@ -1080,7 +1197,8 @@ async function exportMovie(signal){
  nodes.download.href=downloadable;nodes.download.download=name;nodes.download.hidden=false;
  const short=shortKeepSummary(repairs);
  const details=(short?'\n'+short+'。保存した編集はそのままです。':'')+(adjustment?'\n'+(adjustment.maxShift>0?'書き出し時だけ位置を調整（最大 '+adjustment.maxShift.toFixed(3)+'秒）。保存した編集はそのままです。':'書き出し時の結合：')+'\n'+adjustment.labels.join('\n'):'');
- reportExport('書き出しました。'+(audio.hasAudio?'「書き出し結果の音声を聞く」で確認できます。':'元動画に音声がないため、映像のみです。')+details,'done');
+ reportExport('書き出しました。'+(audio.hasAudio?'「書き出し結果の音声を聞く」で確認できます。':'元動画に音声がないため、映像のみです。')+details+
+  (returnedLabels.length?'\n語を途中で切らないため、書き出しだけ次の自動カットを戻しました。 '+[...new Set(returnedLabels)].join('、'):''),'done');
  void shareOutput(true);
  const before=input,after=output;
  void (async()=>{
