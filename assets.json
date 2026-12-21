@@ -34,5 +34,10 @@
   "./diagnostic.mjs",
   "./asr-probe.mjs",
   "./speech-gate.mjs",
+  "./auto-plan.mjs",
+  "./edit-state.mjs",
+  "./cut-preview.mjs",
+  "./text-edit.mjs",
+  "./text-edit.css",
   "./audio-check.mjs"
 ]

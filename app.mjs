@@ -1,20 +1,33 @@
+import {mountTextEdit} from './text-edit.mjs';
+import {createCutPreview} from './cut-preview.mjs';
+import {buildAutoCuts,quietBoundary} from './auto-plan.mjs';
+import {transcriptTokens,subtractCuts,markTokens} from './edit-state.mjs';
 import {inspectMov} from './mov.mjs';
 import {inspectAudio,decodeWindow,waveform,mono16,readMono16} from './audio.mjs';
 import {read,save,fingerprint,localFolder,writer} from './persistence.mjs';
 import {pcmStore} from './pcmstore.mjs';
 import {createJournal} from './diagnostic.mjs';
-import {buildSpeechGate,speechWithin} from './speech-gate.mjs';
+import {buildSpeechGate,planContextWindows,collectContextWords} from './speech-gate.mjs';
 import {makeAudioCheck,bracketOnly,repeatedBrackets} from './audio-check.mjs';
 
 const $=id=>document.getElementById(id);
 const nodes=Object.fromEntries(['cap','file','current','preview','model','modelType','transcribe','cancel','job','progress','find','full','fullText','suggestions','lines','from','to','cut','undo','cuts','export','share','download','offline','measure','measurement','interrupted','previewLoad','backend','memory','audioCheck','extracted','audioStats','speechWarn','segmentBox','segmentCount','segments','redo','exportListen','exportAudio','exportAudioInfo'].map(id=>[id,$(id)]));
 let input=null, key='', info=null, df=null, state=null, active=null, playback=null, output=null, downloadable=null, undo=[], offlineReady=false;
-let rows=[],audioURL=null,exportAudioSeconds=0;
+let rows=[],audioURL=null,exportAudioSeconds=0,redoStack=[];
+const autoCut=$('autoCut'),autoSummary=$('autoSummary'),keepGap=$('keepGap'),redoEdit=$('redoEdit'),clearAuto=$('clearAuto'),remainingOnly=$('remainingOnly');
+const seamPanel=$('seamPanel'),seamVideo=$('seamVideo'),seamStatus=$('seamStatus');
+const seam=createCutPreview(seamVideo,{onStatus:text=>{seamStatus.textContent=text;}});
+function closeSeam(){seam.close();if(seamPanel.open)seamPanel.close();}
+$('closeSeam').onclick=closeSeam;seamPanel.addEventListener('close',()=>{if(!seamPanel.open)seam.close();});
+const editor=mountTextEdit($('touchText'),{onEdit:(items,remove)=>void task(()=>editWords(items,remove)),onPreview:playSeam});
+let currentTokens=[],baseTokenRows=null,tokenCache=[];
+
 function clearOutput(){
+ closeSeam();
  resetExportChoice();
  output=null;exportAudioSeconds=0;
  nodes.exportAudio.pause();nodes.exportAudio.removeAttribute('src');nodes.exportAudio.load();
- nodes.exportAudio.hidden=true;nodes.exportAudioInfo.hidden=true;
+ nodes.exportAudio.hidden=true;nodes.exportAudioInfo.hidden=true;$('exportFormat').hidden=true;
  if(downloadable){URL.revokeObjectURL(downloadable);downloadable=null;}
  nodes.download.hidden=true;nodes.download.removeAttribute('href');
 }
@@ -37,7 +50,7 @@ function segmentLine(row){
 }
 function loadSegments(showSaved){
  rows=showSaved&&state?[...state.base.map(q=>({start:q.start,end:q.end,text:q.text,label:'1回目',pass:1,needsReview:q.needsReview})),
-  ...(state.secondary||[]).map(q=>({start:q.s,end:q.z,text:q.text,label:'2回目',pass:2,needsReview:q.needsReview}))]:[];
+  ...(state.secondaryDisplay||state.secondary||[]).map(q=>({start:q.s,end:q.z,text:q.text,label:'2回目',pass:2,needsReview:q.needsReview}))]:[];
  nodes.segments.replaceChildren(...rows.map(segmentLine));
  nodes.segmentBox.open=!!rows.length;paintSegmentStatus();
 }
@@ -45,9 +58,12 @@ function addSegment(row){
  rows.push(row);nodes.segments.append(segmentLine(row));nodes.segmentBox.open=true;paintSegmentStatus();
 }
 const journal=createJournal();
-const ASR_REVISION=7,ASR_PREF='silencecut-ipad-v7';
+const ASR_REVISION=8,ASR_PREF='silencecut-ipad-v8';
 const priorJob=journal.interrupted();
+const recovery=$('recovery'),reselect=$('reselect');
+reselect.onclick=()=>nodes.file.click();
 const recoveredGPU=/GPU（WebGPU）/.test(priorJob?.phase??'');
+const recoveredSmall=priorJob?.events?.at(-1)?.detail?.includes('Whisper small');
 const backendNote=$('backendNote');
 function explainBackend(text){backendNote.textContent=text;backendNote.hidden=!text;}
 try{
@@ -56,8 +72,9 @@ try{
  if(['tiny','base','small','kotoba'].includes(model))nodes.modelType.value=model;
  if(['webgpu','wasm'].includes(backend))nodes.backend.value=backend;
 }catch{}
-if(!navigator.gpu||recoveredGPU)nodes.backend.value='wasm';
-if(recoveredGPU)explainBackend('前回はGPUで処理中にページが止まりました。続きから始めるとCPUで再開します。');
+if(!navigator.gpu||recoveredGPU||recoveredSmall)nodes.backend.value='wasm';
+if(recoveredSmall){nodes.modelType.value='base';explainBackend('Smallで処理中にページが止まったため、Base＋CPUを選びました。');}
+else if(recoveredGPU)explainBackend('前回はGPUで処理中にページが止まりました。続きから始めるとCPUで再開します。');
 const backendLabel=b=>b==='wasm'?'CPU（WASM）':'GPU（WebGPU）';
 const modelBytes={tiny:98514970,base:145200000,small:302134610,kotoba:537587006};
 const sizeText=n=>!Number.isFinite(n)?'不明':n>=1e9?(n/1e9).toFixed(2)+' GB':(n/1e6).toFixed(2)+' MB';
@@ -70,10 +87,11 @@ function memoryText(e,history=[]){
 }
 function showInterrupted(entry){
  if(!entry)return;
+ recovery.hidden=false;
  const {video,phase,events}=entry,e=events.at(-1);
  nodes.interrupted.hidden=false;
  nodes.interrupted.textContent='前回は「'+(phase||'開始処理')+'」の途中で止まりました。原因は未確定です。'+
-  (video.name?' 同じ動画を選び直してください：'+video.name+' ／ '+sizeText(video.size)+' ／ '+(video.duration==null?'長さ不明':fmt(video.duration))+'。':'')+
+  (video.name?' 前回の動画：'+video.name+' ／ '+sizeText(video.size)+' ／ '+(video.duration==null?'長さ不明':fmt(video.duration))+'。':'')+
   (e?.chunk?' 区間 '+e.chunk+(e.totalChunks?'／'+e.totalChunks:'')+'。':'')+
   (e?.estimatedBytes==null?'':' その段階の目安：'+sizeText(e.estimatedBytes)+'。')+
   (e?.detail?' '+e.detail:'')+' '+memoryText(e,events)+' Safari全体・GPUの使用量ではありません。';
@@ -99,7 +117,7 @@ function supported(){
  nodes.cap.textContent=!isSecureContext?'HTTPSで開いてください。ZIP内のHTMLを直接開く方法は使えません。':
   !navigator.storage?.getDirectory?'このブラウザでは端末内のファイル保存が使えません。iPadOS 26以降の普通のSafariタブで試してください。':
   typeof AudioDecoder!=='function'?'音声を開く機能が見つかりません。iPadOS 26以降のSafariで開いてください。':
-  navigator.gpu?'おすすめはWhisper Small＋GPUです。GPUで失敗した区間はCPUで試し直します。':'このブラウザではGPUの機能が見つかりません。CPUで試せます。';
+  'おすすめはWhisper Base＋CPUです。モデルの準備と動画の選択を先にしてください。';
  return ok;
 }
 supported();
@@ -117,12 +135,15 @@ async function setupOffline(){
 }
 void setupOffline();
 function refresh(){
- const busy=!!active;nodes.file.disabled=busy;nodes.modelType.disabled=busy;nodes.model.disabled=busy||!isSecureContext;nodes.backend.disabled=busy;
+ const busy=!!active;nodes.file.disabled=busy;reselect.disabled=busy;nodes.modelType.disabled=busy;nodes.model.disabled=busy||!isSecureContext;nodes.backend.disabled=busy;
  nodes.transcribe.disabled=nodes.measure.disabled=busy||!info||typeof AudioDecoder!=='function';
  nodes.previewLoad.disabled=busy||!input;
  nodes.audioCheck.disabled=busy||!input||typeof AudioDecoder!=='function';
  nodes.redo.disabled=busy||!state?.base?.length;
- nodes.find.disabled=busy||!state?.groups?.length;nodes.export.disabled=busy||!info||!state?.cuts?.length;
+ nodes.find.disabled=busy||!state?.groups?.length;nodes.export.disabled=busy||!info||!(state?.cuts?.length||state?.autoReady);
+ autoCut.disabled=busy||!info||typeof AudioDecoder!=='function';keepGap.disabled=busy;
+ redoEdit.disabled=busy||!state||!redoStack.length;clearAuto.disabled=busy||!state?.cuts?.some(q=>q[5]?.auto);
+ remainingOnly.disabled=busy||!currentTokens.length;nodes.cancel.hidden=!busy;
  nodes.cut.disabled=busy||!info;nodes.undo.disabled=busy||!undo.length;nodes.cancel.disabled=!busy;
  nodes.share.disabled=busy||!output||typeof navigator.share!=='function';
  nodes.exportListen.disabled=busy||!output||!exportAudioSeconds;
@@ -133,7 +154,7 @@ nodes.modelType.onchange=()=>{try{localStorage.setItem(ASR_PREF+'-model',nodes.m
 
 async function task(f){
  if(active)return;
- active=new AbortController();refresh();nodes.progress.hidden=true;
+ closeSeam();active=new AbortController();refresh();nodes.progress.hidden=true;
  try{await f(active.signal);}
  catch(e){error(e);}
  finally{active=null;nodes.progress.hidden=true;refresh();}
@@ -154,8 +175,9 @@ function openPreview(){
  if(!playback){playback=URL.createObjectURL(input);nodes.preview.src=playback;nodes.preview.hidden=false;}
  return true;
 }
-nodes.previewLoad.onclick=()=>{if(openPreview())void nodes.preview.play().catch(()=>{});};
+nodes.previewLoad.onclick=()=>{closeSeam();if(openPreview())void nodes.preview.play().catch(()=>{});};
 function peek(t){
+ closeSeam();
  if(!openPreview())return;
  nodes.preview.currentTime=Math.max(0,t-.55);void nodes.preview.play().catch(()=>{});
  nodes.preview.scrollIntoView({block:'nearest',behavior:'smooth'});
@@ -170,7 +192,69 @@ function ranges(list){
  return o;
 }
 function invalidateOutput(){clearOutput();}
-function rememberUndo(){if(state){invalidateOutput();undo.push({cuts:structuredClone(state.cuts),suggestions:structuredClone(state.suggestions)});if(undo.length>40)undo.shift();}}
+const cutRecord=(lo,hi,reason,meta)=>[frame(lo),Math.max(frame(lo)+1,frame(hi)),reason,lo,hi,meta];
+function historySnapshot(){return structuredClone({cuts:state.cuts,suggestions:state.suggestions,autoMarkers:state.autoMarkers??[],autoKeep:state.autoKeep??[],autoReady:!!state.autoReady});}
+function rememberUndo(){
+ if(!state)return;
+ invalidateOutput();undo.push(historySnapshot());redoStack=[];
+ if(undo.length>40)undo.shift();
+}
+async function fromHistory(older,newer){
+ if(active||!state||!older.length)return;
+ const entry=older.pop();newer.push(historySnapshot());
+ invalidateOutput();Object.assign(state,entry);await store();paint();refresh();
+}
+function playSeam(d){
+ if(!input||!info||active||!d)return;
+ releasePreview();nodes.extracted.pause();nodes.exportAudio.pause();
+ if(!seamPanel.open)seamPanel.showModal();
+ seam.play(input,ranges(state.cuts.map(cutSeconds)),[d.start,d.end],info.durationSeconds);
+}
+async function editWords(items,remove){
+ if(!items.length||!state||!input)return;
+ const a=items[0],b=items.at(-1),duration=info.durationSeconds;
+ const mid=t=>(t.start+t.end)/2;
+ let l=a.start,r=b.end;
+ if(!a.gap){
+  const i=currentTokens.findIndex(t=>t.id===a.id);
+  const prev=currentTokens.slice(0,i).findLast(t=>!t.gap);
+  l=quietBoundary(state.rms||[],l,{min:Math.min(l,prev?mid(prev):0),max:Math.max(l,mid(a)),radius:.15});
+ }
+ if(!b.gap){
+  const i=currentTokens.findIndex(t=>t.id===b.id);
+  const next=currentTokens.slice(i+1).find(t=>!t.gap);
+  r=quietBoundary(state.rms||[],r,{min:Math.min(r,mid(b)),max:Math.max(r,next?mid(next):duration),radius:.15});
+ }
+ l=Math.max(0,l);r=Math.min(duration,r);
+ if(r-l<.015){l=Math.max(0,a.start);r=Math.min(duration,b.end);}
+ if(r-l<.015){note('この語の時刻を特定できません。「詳細」で秒数を指定できます。');return;}
+ if(remove&&l<=.001&&r>=duration-.001){note('動画全部は削れません。');return;}
+ rememberUndo();
+ if(remove){
+  state.autoKeep=subtractCuts(state.autoKeep||[],l,r,x=>x,(x,y)=>[x,y]);
+  state.cuts.push(cutRecord(l,r,'全文で編集',{level:'certain'}));
+ }else{
+  state.cuts=subtractCuts(state.cuts,l,r,cutSeconds,(x,y,q)=>cutRecord(x,y,q[2],q[5]));
+  state.autoKeep=ranges([...(state.autoKeep||[]),[l,r]]);
+ }
+ await store();paint();note(remove?'選んだ範囲を削りました。':'選んだ範囲を戻しました。');
+}
+clearAuto.onclick=()=>void task(async()=>{
+ rememberUndo();state.cuts=state.cuts.filter(q=>!q[5]?.auto);state.autoMarkers=[];state.autoKeep=[];await store();paint();
+ note('自動カットを全部戻しました。手動のカットは残っています。');
+});
+remainingOnly.onchange=()=>paintEditor();
+function paintEditor(){
+ if(!state){editor.render([]);return;}
+ if(baseTokenRows!==state.base||state.base.length!==tokenCache.baseCount){
+  baseTokenRows=state.base;tokenCache=transcriptTokens(state.base,info.durationSeconds);tokenCache.baseCount=state.base.length;
+ }
+ currentTokens=markTokens(tokenCache,state.autoMarkers||[],state.cuts,cutSeconds);
+ editor.render(currentTokens,{remainingOnly:remainingOnly.checked});
+ const effective=state.cuts.filter(q=>q[5]?.auto),yellow=effective.filter(q=>q[5].level==='review').length;
+ autoSummary.hidden=!state.autoReady;
+ autoSummary.textContent='自動カット '+effective.length+'区間（赤 '+(effective.length-yellow)+'・黄色 '+yellow+'）。黄色も削る状態です。';
+}
 async function addCut(a,b,reason){
  if(!info||!state||active)return;
  const lo=Math.max(0,a),hi=Math.min(info.durationSeconds,b);
@@ -180,15 +264,15 @@ async function addCut(a,b,reason){
  rememberUndo();state.cuts.push(reason==='手動'?[a,b,reason,lo,hi]:[a,b,reason]);await store();paint();refresh();
 }
 nodes.cut.onclick=()=>{if(!nodes.from.value||!nodes.to.value){note('開始と終了の秒数を入れてください。');return;}void addCut(Number(nodes.from.value),Number(nodes.to.value),'手動');};
-nodes.undo.onclick=async()=>{
- const u=undo.pop();if(!u||!state)return;invalidateOutput();Object.assign(state,u);await store();paint();refresh();
-};
+nodes.undo.onclick=()=>void fromHistory(undo,redoStack);
+redoEdit.onclick=()=>void fromHistory(redoStack,undo);
 function lineView(){
  const groups=state?.groups?.filter(g=>g.second?.trim()).length?state.groups:state?.base?.filter(x=>x.text?.trim()).map(x=>({start:x.start,end:x.end,second:x.text,second_words:x.words}));
  return groups||[];
 }
 function paint(){
  if(!state)return;
+ paintEditor();
  const cs=ranges(state.cuts);
  nodes.cuts.replaceChildren();
  for(let i=0;i<state.cuts.length;i++){
@@ -245,9 +329,10 @@ nodes.file.onchange=()=>void task(async signal=>{
  if(!Number.isFinite(next.durationSeconds)||next.durationSeconds<=0)throw Error('動画の長さを確認できません。');
  const fingerprintKey=await fingerprint(file);
  const found=await read('p:'+fingerprintKey);
- info=next;input=file;key=fingerprintKey;state=found?.version===1?found:initState();df=await localFolder(key);undo=[];
- if(state.asrRevision===ASR_REVISION&&state.model&&(state.firstAt<info.durationSeconds||state.secondAt<(state.plan?.work?.length??0)))nodes.modelType.value=state.model;
+ info=next;input=file;key=fingerprintKey;state=found?.version===1?found:initState();df=await localFolder(key);undo=[];redoStack=[];remainingOnly.checked=false;keepGap.value=String(state.keepGap??.30);
+ if(!recoveredSmall&&state.asrRevision===ASR_REVISION&&state.model&&(state.firstAt<info.durationSeconds||!state.groups?.length))nodes.modelType.value=state.model;
  await save('last',key);
+ recovery.hidden=true;
  releasePreview();clearAudioCheck();nodes.measurement.hidden=true;loadSegments(true);
  clearOutput();
  nodes.current.textContent=file.name+' ／ '+sizeText(file.size)+' ／ '+fmt(info.durationSeconds)+(found?' ／ 続きの作業を復元':'');
@@ -346,7 +431,6 @@ async function transcribe(signal,measure=false){
  let backend=navigator.gpu?nodes.backend.value:'wasm',cpuFallback=false;
  if(backend==='wasm'&&model==='kotoba')throw Error('CPUでは Whisper Tiny・Base・Small のいずれかを選んでください。');
  const started=performance.now(),end=measure?Math.min(30,info.durationSeconds):info.durationSeconds;
- const firstSize=5;
  let asr=null,capped=0,flagged=0,gate=[];
  const stop=()=>asr?.close();
  signal.addEventListener('abort',stop,{once:true});
@@ -361,7 +445,7 @@ async function transcribe(signal,measure=false){
   w.close();asr=null;
   if(!signal.aborted)await delay(160);
  };
- async function one(pcm,{phase,chunk,totalChunks,a,b,pad=0,pass=1}){
+ async function one(pcm,{phase,chunk,totalChunks,a,b,voiced=b-a,pad=0,pass=1}){
   safeSignal();
   let memory={wasmBytes:null,jsHeapBytes:null},stage='モデル読込',lastRecord='';
   const record=()=>{
@@ -392,39 +476,24 @@ async function transcribe(signal,measure=false){
    stage=phase;record();
    note(phase+'　区間 '+chunk+'／'+totalChunks+'（'+fmt(a)+'〜'+fmt(b)+'）');
    const audio=await readMono16(pcm,a,b,pad);
-   const packet=await gpuTimeout(asr.infer(audio,{start:a-pad,pass,transfer:true,memorySafe:true,speechSeconds:b-a}));
+   const packet=await gpuTimeout(asr.infer(audio,{start:a-pad,pass,transfer:true,memorySafe:true,speechSeconds:voiced}));
    safeSignal();stage='モデルとメモリを解放';record();return packet;
   }catch(e){
-   if(signal.aborted||backend!=='webgpu'||model==='kotoba'||['MODEL_NEEDED','ASR_JA_PROMPT','NotReadableError','QuotaExceededError','NotFoundError'].includes(e.code||e.name))throw e;
+   if(signal.aborted||backend!=='webgpu'||model==='kotoba'||['MODEL_NEEDED','ASR_SMALL_LIMIT','ASR_JA_PROMPT','NotReadableError','QuotaExceededError','NotFoundError'].includes(e.code||e.name))throw e;
    // Release the failed GPU worker before starting a fresh CPU worker.
    asr?.close();asr=null;await delay(250);safeSignal();
    backend='wasm';cpuFallback=true;nodes.backend.value='wasm';
    explainBackend('GPUで処理できなかったため、止まった区間からCPUで続けています。');
-   return await one(pcm,{phase,chunk,totalChunks,a,b,pad,pass});
+   return await one(pcm,{phase,chunk,totalChunks,a,b,voiced,pad,pass});
   }finally{await closeAsr();}
  }
- async function smallSegments(pcm,opts){
-  const {phase,chunk,totalChunks,a,b,pad=0,pass=1}=opts;
-  const packets=[];
-  const run=async(l,r,depth=0)=>{
-   const q=await one(pcm,{phase,chunk,totalChunks,a:l,b:r,pad,pass});
-   if(q.tokenBudgetReached&&depth<2&&r-l>=2.5){
-    const m=Math.round((l+r)*8000)/16000;await run(l,m,depth+1);await run(m,r,depth+1);
-   }else{
-    if(q.tokenBudgetReached)capped++;
-    const review=!!(q.needsReview||q.tokenBudgetReached);
-    if(review)flagged++;
-    packets.push({...q,needsReview:review,words:rowsAt(q,l,r).map(w=>review?{...w,needsReview:true,timed:false}:w)});
-   }
-  };
-  for(const [l,r] of speechWithin(gate,a,b)){
-   for(let p=l;p<r-.00001;){
-    const edge=Math.min(r,p+firstSize);
-    await run(p,edge);p=edge;
-   }
-  }
-  const text=packets.map(p=>p.text||'').join('');
-  return {text,words:packets.flatMap(p=>p.words),needsReview:packets.some(p=>p.needsReview),annotationOnly:bracketOnly(text)||(packets.length>0&&packets.every(p=>p.annotationOnly))};
+ async function contextSegment(pcm,opts){
+  const {a,b}=opts;
+  const q=await one(pcm,opts);
+  if(q.tokenBudgetReached)capped++;
+  const review=!!(q.needsReview||q.tokenBudgetReached);
+  if(review)flagged++;
+  return {...q,needsReview:review,words:rowsAt(q,a,b).map(w=>review?{...w,needsReview:true,timed:false}:w)};
  }
  try{
   const pcm=await monoOnDisk(end,signal);
@@ -432,52 +501,55 @@ async function transcribe(signal,measure=false){
   if(!gate.length){
    const message='声のある区間を見つけられませんでした。「取り出した音声を聞く」で元の音を確認してください。';
    if(measure){nodes.measurement.hidden=false;nodes.measurement.textContent=message;}
-   note(message);return;
+   note(message);return false;
   }
   if(!await (await import('./asr.mjs')).cachedASR(model))
    throw Error('このモデルはまだ端末にありません。「初回：無料モデルを準備する」を押してください。');
   if(!measure&&state.base?.length&&(state.model!==model||state.asrRevision!==ASR_REVISION)){
-   if(!window.confirm('新しい設定で文字起こしをやり直します。保存したカットは残ります。前の文字起こしと未採用の候補は置き換わります。続けますか？'))return;
-   Object.assign(state,{model:null,firstAt:0,secondAt:0,base:[],groups:[],secondary:[],suggestions:[],plan:null,detectInfo:null});
+   if(!window.confirm('新しい設定で文字起こしをやり直します。保存したカットは残ります。前の文字起こしと未採用の候補は置き換わります。続けますか？'))return false;
+   Object.assign(state,{model:null,firstAt:0,secondAt:0,base:[],groups:[],secondary:[],secondaryDisplay:[],suggestions:[],plan:null,detectInfo:null});
    await store();paint();
   }
   loadSegments(!measure);
+  const windows=planContextWindows(gate,state.rms,end);
   if(measure){
-   let preview=[],k=0;
-   for(let a=0;a<end-.00001;){
-    const b=Math.min(end,a+firstSize);
-    const packet=await smallSegments(pcm,{phase:'30秒テストの文字起こし',chunk:++k,totalChunks:Math.ceil(end/firstSize),a,b});
-    safeSignal();addSegment({label:'30秒テスト',pass:1,start:a,end:b,text:packet.text,needsReview:packet.needsReview,annotationOnly:packet.annotationOnly});preview.push(String(packet.text||''));a=b;progress(.24+.76*b/end);
+   const preview=[];
+   for(const [k,w] of windows.entries()){
+    const packet=await contextSegment(pcm,{...w,phase:'30秒テストの文字起こし',chunk:k+1,totalChunks:windows.length});
+    safeSignal();addSegment({label:'30秒テスト',pass:1,start:w.a,end:w.b,text:packet.text,needsReview:packet.needsReview,annotationOnly:packet.annotationOnly});preview.push(packet.text||'');progress(.24+.76*w.b/end);
    }
    const elapsed=((performance.now()-started)/1000).toFixed(1);
    nodes.measurement.hidden=false;nodes.measurement.textContent='最初の'+fmt(end)+'のテスト結果：'+(preview.join(' ').trim()||'文字は検出されませんでした。');
    note('30秒テスト完了：'+elapsed+'秒。'+backendLabel(backend)+'。音声準備とモデル読込を含みます。'+(capped||flagged?' 不安定な区間は聞き直してください。':''));
    if(cpuFallback)explainBackend('GPUからCPUに切り替えて完了しました。');return;
   }
-  for(let a=state.firstAt;a<end-.00001;){
-   safeSignal();const b=Math.min(end,a+firstSize);
-   const packet=await smallSegments(pcm,{phase:'1回目の文字起こし',chunk:state.base.length+1,totalChunks:state.base.length+Math.ceil((end-a)/firstSize),a,b});
-   safeSignal();state.model=model;state.asrRevision=ASR_REVISION;state.base.push({start:a,end:b,text:packet.text,words:packet.words,needsReview:packet.needsReview});
-   addSegment({label:'1回目',pass:1,start:a,end:b,text:packet.text,needsReview:packet.needsReview,annotationOnly:packet.annotationOnly});
-   state.firstAt=b;a=b;await store();progress(.24+.37*b/end);
+  for(const [k,w] of windows.entries()){
+   safeSignal();if(w.b<=state.firstAt+.00001)continue;
+   const packet=await contextSegment(pcm,{...w,phase:'1回目の文字起こし',chunk:k+1,totalChunks:windows.length});
+   safeSignal();state.model=model;state.asrRevision=ASR_REVISION;state.base.push({start:w.a,end:w.b,text:packet.text,words:packet.words,needsReview:packet.needsReview});
+   addSegment({label:'1回目',pass:1,start:w.a,end:w.b,text:packet.text,needsReview:packet.needsReview,annotationOnly:packet.annotationOnly});
+   state.firstAt=w.b;await store();progress(.24+.37*w.b/end);
   }
+  state.firstAt=end;
   if(!state.plan){
-   // Release GPU and its tensors before preparing the Python worker.
    await closeAsr();
    journal.record('声のまとまりを調べる');
    note('声のまとまりを調べています。');
    const det=await import('./detect.mjs');
    state.plan=await det.planSpeech({analysis:analysis(),originalWords:state.base.flatMap(g=>g.words).filter(w=>!w.needsReview),signal});
-   state.secondary=[];state.secondAt=0;await store();
+   state.secondary=[];state.secondaryDisplay=[];state.secondAt=0;await store();
   }
   const {groups,work,voice,quiet}=state.plan;
-  for(let k=state.secondAt;k<work.length;k++){
+  const second=work.length?planContextWindows(gate,state.rms,end,{target:12}):[];
+  for(let k=state.secondAt;k<second.length;k++){
    safeSignal();
-   const [i,j,s,z,a,b]=work[k],pad=.7;
-   const packet=await smallSegments(pcm,{phase:'2回目の文字起こし',chunk:k+1,totalChunks:work.length,a,b,pad,pass:2});
-   safeSignal();state.secondary.push({i,j,s,z,text:packet.text,words:packet.words,needsReview:packet.needsReview});
-   addSegment({label:'2回目',pass:2,start:s,end:z,text:packet.text,needsReview:packet.needsReview,annotationOnly:packet.annotationOnly});
-   state.secondAt=k+1;await store();progress(.61+.39*state.secondAt/Math.max(1,work.length));
+   const w=second[k];
+   const packet=await contextSegment(pcm,{...w,phase:'2回目の文字起こし',chunk:k+1,totalChunks:second.length,pad:Math.min(.35,Math.max(0,(25-w.b+w.a)/2)),pass:2});
+   safeSignal();
+   state.secondary.push(...collectContextWords(work,packet.words,w.a,w.b,packet.needsReview));
+   state.secondaryDisplay.push({s:w.a,z:w.b,text:packet.text,needsReview:packet.needsReview});
+   addSegment({label:'2回目',pass:2,start:w.a,end:w.b,text:packet.text,needsReview:packet.needsReview,annotationOnly:packet.annotationOnly});
+   state.secondAt=k+1;await store();progress(.61+.39*state.secondAt/Math.max(1,second.length));
   }
   await closeAsr();
   const offsets=[];
@@ -499,7 +571,7 @@ async function transcribe(signal,measure=false){
   state.groups=ready;state.detectInfo={voice,quiet,voiceThreshold:voice,quietThreshold:quiet,offset};
   await store();
   note('文字起こしが終わりました。'+(capped||flagged?'不安定な区間は聞き直してください。':'「言い直し候補を探す」へ進めます。'));
- if(cpuFallback)explainBackend('GPUからCPUに切り替えて完了しました。');paint();
+ if(cpuFallback)explainBackend('GPUからCPUに切り替えて完了しました。');paint();return true;
  }finally{signal.removeEventListener('abort',stop);await closeAsr();}
 }
 nodes.transcribe.onclick=()=>void task(signal=>logTask(signal,()=>transcribe(signal)));
@@ -521,10 +593,67 @@ nodes.redo.onclick=()=>void task(async signal=>{
  if(!input||!state?.base?.length)return;
  if(!await (await import('./asr.mjs')).cachedASR(nodes.modelType.value))throw Error('先に「初回：無料モデルを準備する」を押してください。');
  if(!window.confirm('この動画の文字起こしと未採用の候補をやり直します。保存したカットは残ります。続けますか？'))return;
- Object.assign(state,{model:null,firstAt:0,secondAt:0,base:[],groups:[],secondary:[],suggestions:[],plan:null,detectInfo:null});
+ Object.assign(state,{model:null,firstAt:0,secondAt:0,base:[],groups:[],secondary:[],secondaryDisplay:[],suggestions:[],plan:null,detectInfo:null});
  await store();paint();loadSegments(false);
  await logTask(signal,()=>transcribe(signal));
 });
+async function readyForAuto(signal){
+ const model=nodes.modelType.value,mod=await import('./asr.mjs');
+ if(await mod.cachedASR(model))return;
+ note('初回だけ、無料の文字起こしモデルを端末に保存しています…');
+ journal.record('モデルの取得と保存',{estimatedBytes:modelBytes[model]});
+ const asr=await getAsr(model),stop=()=>asr.close();
+ signal.addEventListener('abort',stop,{once:true});
+ try{await asr.init({model,prepareOnly:true,allowDownload:true});safeSignal();}
+ finally{signal.removeEventListener('abort',stop);asr.close();}
+}
+autoCut.onclick=()=>void task(signal=>logTask(signal,async()=>{
+ if(!input||!info)return;
+ const gap=keepGap.valueAsNumber;
+ if(!Number.isFinite(gap)||gap<0||gap>3)throw Error('間を残す長さは0〜3秒で入力してください。');
+ const model=nodes.modelType.value;
+ const done=state.asrRevision===ASR_REVISION&&state.model===model&&state.detectInfo&&state.base?.length&&state.firstAt>=info.durationSeconds-.001;
+ if(!done){
+  await readyForAuto(signal);
+  if(!await transcribe(signal))return;
+ }
+ safeSignal();
+ note('無音・フィラー・言い直し・重複を調べています…');
+ journal.record('自動カットの候補を調べる');
+ let candidates=[],limited=false;
+ if(state.groups?.length){
+  try{
+   const mod=await import('./detect.mjs'),pcm=await decodeToDisk(signal);
+   const found=await mod.detectCandidates({analysis:analysis(),groups:state.groups,
+    words:state.groups.flatMap(g=>g.second_words||[]),originalWords:state.base.flatMap(g=>g.words),pcm,signal,info:state.detectInfo,
+    onProgress:p=>{if(Number.isFinite(p?.fraction))progress(p.fraction);}});
+   candidates=found.candidates||[];
+  }catch(e){
+   if(signal.aborted||e.name==='AbortError')throw e;
+   limited=true;
+  }
+ }
+ safeSignal();
+ const uncertain=(state.secondary||[]).filter(q=>q.needsReview).map(q=>[frame(q.s),frame(q.z)]);
+ const seen=new Map((state.suggestions||[]).filter(q=>q.done==='keep').map(q=>[q.id,q]));
+ candidates=candidates.filter(q=>!seen.has(q.id)).map(q=>uncertain.some(r=>intersect(r,[q.a,q.b]))?{...q,confidence:'review'}:q);
+ const auto=buildAutoCuts({duration:info.durationSeconds,rms:state.rms,peaks:state.peaks,words:state.base.flatMap(x=>x.words),
+   groups:state.groups,candidates,fps:info.fps||30,keepGap:gap});
+ const duration=info.durationSeconds;
+ let generated=auto.filter(q=>Number.isFinite(q.start)&&Number.isFinite(q.end)&&q.start>=0&&q.end<=duration+.00001&&q.end-q.start>=.012)
+  .map(q=>cutRecord(q.start,Math.min(q.end,duration),q.label,{auto:true,level:q.level}));
+ const manual=state.cuts.filter(q=>!q[5]?.auto);
+ const keepOverrides=ranges([...(state.autoKeep||[]),...[...seen.values()].map(q=>[seconds(q.a),seconds(q.b)])]);
+ for(const [l,r] of keepOverrides)generated=subtractCuts(generated,l,r,cutSeconds,(x,y,q)=>cutRecord(x,y,q[2],q[5]));
+ const all=[...manual,...generated].sort((a,b)=>cutSeconds(a)[0]-cutSeconds(b)[0]);
+ const removed=ranges(all.map(cutSeconds)).reduce((n,[l,r])=>n+r-l,0);
+ if(removed>duration-.05)throw Error('ほぼ全体が削られる結果になったため、自動カットを追加しませんでした。');
+ rememberUndo();
+ state.cuts=all;state.keepGap=gap;state.autoReady=true;
+ state.autoMarkers=generated.map(q=>({start:q[3],end:q[4],label:q[2],level:q[5].level}));
+ await store();paint();progress(1);
+ note((limited?'詳しい候補検出を開けなかったため、音量と文字から分かる範囲で処理しました。':'自動カットを適用しました。')+'全文で削る・戻すを調整できます。');
+}));
 nodes.find.onclick=()=>void task(async signal=>{
  note('第12版の判定処理を端末内で実行しています…');progress(.25);
  const mod=await import('./detect.mjs');
@@ -574,10 +703,10 @@ function proposeAtSafeEnds(plan,keep,cuts,source,total){
  }
  return 'この切り方は、削るはずの後ろのコマまで必要なため、書き出しを止めました。\n'+labels.join('\n')+
   (canRetry?'\n最大 '+Math.max(...shift).toFixed(3)+'秒だけ多く削る、上記の調整で書き出せます。保存したカットは変えません。'
-    :'\n「3. 削る範囲を確認」で、該当するカットの開始位置を少し早めてください。');
+    :'\n「2. 自動カットして全文で直す」で、該当するカットの開始位置を少し早めてください。');
 }
 function beginExport(retry=false){
- if(active||!input||!info||!state?.cuts?.length)return;
+ if(active||!input||!info||!(state?.cuts?.length||state?.autoReady))return;
  const choice=retry?proposedExport:null;
  if(retry&&(!choice||choice.source!==input||choice.stamp!==JSON.stringify(state.cuts))){
   resetExportChoice();reportExport('編集が変わりました。もう一度、書き出しを押してください。','error');return;
@@ -608,7 +737,7 @@ async function exportMovie(signal,choice){
  const {inspectRemuxPlan,remuxMov,inspectExportAudio}=await import('./remux.mjs');
  const plan=await inspectRemuxPlan(input,keep,{signal});safeSignal();
  if(plan.postrollSamples){
-  if(choice)throw Error('調整した位置も安全に書き出せないため止めました。「3. 削る範囲を確認」で手動調整してください。');
+  if(choice)throw Error('調整した位置も安全に書き出せないため止めました。「2. 自動カットして全文で直す」で手動調整してください。');
   reportExport(proposeAtSafeEnds(plan,keep,state.cuts,input,info.durationSeconds),'error');return;
  }
  const estimate=await navigator.storage.estimate?.();
@@ -632,6 +761,8 @@ async function exportMovie(signal,choice){
    ?'音声トラック：あり（AAC） ／ 再生時間：'+fmt(audio.durationSeconds)+' ／ サンプル数：'+audio.samples.toLocaleString('ja-JP')+'（AACパケット）'
    :'音声トラック：なし（元動画にもありません） ／ 再生時間：0秒 ／ サンプル数：0';
  nodes.exportAudioInfo.hidden=false;
+ $('exportFormat').hidden=false;
+ $('exportFormatText').textContent='MOV / video/quicktime。'+(audio.layout||'')+'。映像の編集区間 '+(audio.videoEdits??'不明')+'件、音声の編集区間 '+(audio.edits??0)+'件。';
  output=new File([written],written.name,{type:'video/quicktime'});
  downloadable=URL.createObjectURL(output);
  nodes.download.href=downloadable;nodes.download.download=name;nodes.download.hidden=false;
@@ -661,9 +792,12 @@ nodes.share.onclick=()=>{
  if(!output)return;
  try{
   // Blob-backed File: this does not call arrayBuffer() on the output.
-  const file=output.type?output:new File([output],output.name,{type:'video/quicktime'});
+  const name=output.name.replace(/\.[^.]+$/,'')+'.mov';
+  const file=output.type==='video/quicktime'&&output.name===name?output:new File([output],name,{type:'video/quicktime'});
   const data={files:[file]};
-  if(!navigator.canShare?.(data)){reportExport('このサイズ・形式は共有できません。「ファイル」に保存してください。');return;}
-  navigator.share(data).catch(e=>{if(e.name!=='AbortError')reportExport('共有できませんでした。「ファイル」に保存してください。');});
+  if(!navigator.canShare?.(data)){reportExport('このSafariでは動画ファイルを共有できません。「ファイル」に保存し、ファイルアプリで動画を開いて共有を試してください。');return;}
+  navigator.share(data).catch(e=>{if(e.name!=='AbortError')reportExport('共有できませんでした。「ファイル」に保存し、ファイルアプリで動画を開いて共有を試してください。');});
  }catch(e){reportExport('共有できませんでした。\n'+msg(e),'error');}
 };
+
+editor.render([]);

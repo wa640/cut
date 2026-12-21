@@ -1,6 +1,6 @@
 /* Static app only. Model weights are managed by the inference worker's
    dedicated cache. Nothing read from the file picker enters the network. */
-const VERSION='silencecut-ipad-pilot-7-speech-export';
+const VERSION='silencecut-ipad-pilot-8-revised-auto-edit';
 const root=new URL('./',self.location);
 const asset=(p)=>new URL(p,root).href;
 self.addEventListener('install',e=>e.waitUntil((async()=>{

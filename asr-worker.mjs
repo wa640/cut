@@ -1,6 +1,6 @@
 import {withWasmProbe} from './asr-probe.mjs';
 import { MODELS, MODEL_CACHE, modelURL } from './asr-models.mjs';
-let runtimePromise;
+let runtimePromise,runtimeMemoryPages;
 
 let active = null, activeBackend = null, recognizer = null;
 let taskQueue=Promise.resolve();
@@ -30,7 +30,7 @@ export function japaneseWhisperPrompt(c){
 
 
 // Token budget follows voiced time, not Whisper's internal padding.
-export const speechTokenLimit=(seconds,safe=true)=>Math.min(safe?76:128,Math.max(12,Math.ceil(seconds*11)+8));
+export const speechTokenLimit=(seconds,safe=true)=>Math.min(safe?130:160,Math.max(12,Math.ceil(seconds*9)+10));
 export function collapseWhisperLoops(text){
   const chars=Array.from(text),drop=new Uint8Array(chars.length);
   let loops=0;
@@ -72,7 +72,7 @@ export function selectedLogprob(data,id,temperature=1){
 const transcribe = async (data, id) => {
   const {action,options}=data;
   if(action==='init'){
-    const {model='small',allowDownload=false,prepareOnly=false,backend='webgpu'}=options||{};
+    const {model='base',allowDownload=false,prepareOnly=false,backend='webgpu'}=options||{};
     const spec=MODELS[model];
     if(!spec || !Object.hasOwn(MODELS,model)) throw new Error('文字起こしモデルの指定が不明です。');
     if(backend!=='webgpu'&&backend!=='wasm') throw new Error('文字起こし方式の指定が不明です。');
@@ -130,6 +130,10 @@ const transcribe = async (data, id) => {
     }
     if (recognizer) throw Error('別のモデルを開く前に、文字起こしを終了してください。');
     progress(id,{phase:'prepare',status:'runtime',model,backend});
+    const pages=model==='small'?15000:65536; // 937.5 MiB WASM, not entire Safari process.
+    if(runtimeMemoryPages!==undefined&&runtimeMemoryPages!==pages)throw Error('別のモデルには新しい処理ワーカーが必要です。');
+    runtimeMemoryPages=pages;
+    globalThis.__silencecutMaxWasmPages=pages;
     const {pipeline,env}=await (runtimePromise??=import('./vendor-asr/transformers.min.mjs'));
     env.localModelPath="/silencecut-internal-asr/";
     env.allowLocalModels=true;
@@ -216,8 +220,9 @@ const transcribe = async (data, id) => {
       const collapsed=collapseWhisperLoops(text),ratio=await whisperCompression(text);
       const avgLogprob=scored>=3?scoreSum/scored:null;
       const tokenBudgetReached=generatedTokens>=settings.max_new_tokens&&!stopIDs.includes(last);
-      const suspect=collapsed.loops>0||ratio>2.4||(avgLogprob!==null&&avgLogprob< -1)||tokenBudgetReached;
-      return {result,text,collapsed,ratio,avgLogprob,tokenBudgetReached,generatedTokens,suspect};
+      const missingSpeech=speechSeconds>=.5&&(!text.trim()||isNonSpeechAnnotation(text));
+      const suspect=collapsed.loops>0||ratio>2.4||(avgLogprob!==null&&avgLogprob< -1)||tokenBudgetReached||missingSpeech;
+      return {result,text,collapsed,ratio,avgLogprob,tokenBudgetReached,generatedTokens,suspect,missingSpeech};
     };
     let best;
     try {best=await run(mode==='segment'?true:'word');}
@@ -229,7 +234,7 @@ const transcribe = async (data, id) => {
       progress(id,{phase:'inference',status:'retry',reason:'asr-confidence',model:active,backend:activeBackend,audioSeconds:secs,pass:options?.pass});
       // One bounded retry; do not allocate another word-alignment trace.
       const retry=await run(true,.4);
-      const rank=m=>(m.collapsed.loops?8:0)+(m.ratio>2.4?4:0)+(m.tokenBudgetReached?2:0)+(m.avgLogprob!==null&&m.avgLogprob< -1?1:0);
+      const rank=m=>(m.collapsed.loops?8:0)+(m.missingSpeech?6:0)+(m.ratio>2.4?4:0)+(m.tokenBudgetReached?2:0)+(m.avgLogprob!==null&&m.avgLogprob< -1?1:0);
       if(retry.text.trim()&&(!best.text.trim()||rank(retry)<rank(best))){best=retry;mode='segment';}
     }
     const {result,collapsed,tokenBudgetReached,generatedTokens}=best;
@@ -254,6 +259,10 @@ self.addEventListener('message',({data})=>{
   if(!Number.isInteger(id))return;
   taskQueue=taskQueue.then(async()=>{
     try {postMessage({id,value:await withWasmProbe(bytes=>progress(id,{phase:'memory',...bytes}),()=>transcribe(data,id))});}
-    catch (e){postMessage({id,error:e?.message||String(e),code:e?.code||''});}
+    catch (e){
+      const smallRun=runtimeMemoryPages===15000&&(data.action==='init'||data.action==='infer')&&e?.code!=='ASR_JA_PROMPT';
+      if(smallRun)postMessage({id,error:'SmallはWASMの上限（937.5 MiB）内で処理を続けられませんでした。Base＋CPUを選んでください。詳細：'+String(e?.message||e).slice(0,500),code:'ASR_SMALL_LIMIT'});
+      else postMessage({id,error:e?.message||String(e),code:e?.code||''});
+    }
   });
 });

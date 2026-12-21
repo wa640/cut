@@ -513,7 +513,8 @@ function audioPlan(p,signal){
 export async function inspectExportAudio(file,{signal}={}){
   const x=await inspect(file,signal,false);
   const at=x.tracks.find(t=>t.handler==='soun');
-  if(!at)return {hasAudio:false,durationSeconds:0,samples:0};
+  const structure={layout:x.top.map(y=>y.type).join(' / '),videoEdits:x.tracks.find(t=>t.handler==='vide')?.edits.length};
+  if(!at)return {...structure,hasAudio:false,durationSeconds:0,samples:0};
   const a=aacPackets(x,at),tk=body(x.b,at.tk),d=view(tk);
   if((tk[3]&3)!==3||d.getUint16(tk[0]===1?48:36)!==0x0100||a.length!==at.mc.duration)
     fail('書き出した音声トラックの設定が正しくありません。');
@@ -525,10 +526,10 @@ export async function inspectExportAudio(file,{signal}={}){
   }
   if(visible!==x.movie.duration||visible!==clock(x.b,at.tk).duration)
     fail('書き出した音声と映像の長さが一致しません。');
-  return {hasAudio:true,durationSeconds:visible/x.movie.scale,encodedSeconds:a.length/at.mc.scale,
+  return {...structure,hasAudio:true,durationSeconds:visible/x.movie.scale,encodedSeconds:a.length/at.mc.scale,
     samples:a.packets.length,channels:a.channels,sampleRate:a.sampleRate,mediaTimescale:at.mc.scale,edits:at.edits.length};
 }
-function rebuildTable(stsd,packets,isVideo){
+function rebuildTable(stsd,packets,isVideo,mediaOffset=0,wideOffsets=false){
   const chunks=[],sz=new Uint8Array(12+4*packets.length),d=view(sz);d.setUint32(8,packets.length);
   packets.forEach((p,i)=>{
     d.setUint32(12+4*i,p.size);const old=chunks.at(-1);
@@ -541,7 +542,8 @@ function rebuildTable(stsd,packets,isVideo){
       tableOut('stss',4,packets.flatMap((p,i)=>p.sync?[i+1]:[]),(d,o,n)=>d.setUint32(o,n)),
       box('sdtp',join([new Uint8Array(4),Uint8Array.from(packets,p=>p.dep|| (p.sync?32:16))]))]:[]),
     tableOut('stsc',12,stsc,(d,o,[a,b])=>{two(d,o,[a,b]);d.setUint32(o+8,1);}),box('stsz',sz),
-    tableOut('co64',8,chunks,(d,o,p)=>d.setBigUint64(o,BigInt(p.offset)))]));
+    wideOffsets?tableOut('co64',8,chunks,(d,o,p)=>d.setBigUint64(o,BigInt(p.offset)+BigInt(mediaOffset)))
+      :tableOut('stco',4,chunks,(d,o,p)=>{const offset=p.offset+mediaOffset;if(offset>0xffffffff)fail('チャンク位置が32ビットの範囲を超えています。');d.setUint32(o,offset);})]));
 }
 export async function remuxMov(file,keepSeconds,writable,{signal,onProgress=()=>{},allowPostroll=false}={}){
   try{
@@ -549,7 +551,9 @@ export async function remuxMov(file,keepSeconds,writable,{signal,onProgress=()=>
     const {x,t,segments,ranges,packetCount,postrollSamples,prerollSamples,videoBytes,residual}=p;
     if(postrollSamples&&!allowPostroll)fail('この切り方には終点より後の映像フレームが必要です。書き出しを止めました。該当する終点：'+residual.filter(r=>r.postrollSamples).slice(0,8).map(r=>ranges[r.interval][1].toFixed(3)+'秒').join('、'));
     const audio=audioPlan(p,signal);
-    const ftyp=one(x.top,'ftyp'),brand=await load(file,ftyp.p,ftyp.e);
+    // Spell out the QuickTime brand rather than inheriting MP4-only brands
+    // from an input that might not itself be in a .mov container.
+    const brand=box('ftyp',Uint8Array.of(0x71,0x74,0x20,0x20,0,0,0,0,0x71,0x74,0x20,0x20));
     const vp=[],ap=[],edits=[];
     // Prefer the video timescale for the movie when the source clock is coarse.
     const ms=t.mc.scale;
@@ -576,16 +580,29 @@ export async function remuxMov(file,keepSeconds,writable,{signal,onProgress=()=>
     if(vp.some(p=>p.comp<0||p.comp>0x7fffffff))fail('映像の表示時刻を安全に保存できません。');
     if(audio)for(const p of audio.packets){ap.push({...p,out:mo});mo+=p.size;}
     const stsd=from(x.b,one(t.tables,'stsd'));
-    const tracks=[patchedTrack(x,t,rebuildTable(stsd,vp,true),Math.max(vdts,vend),visible,edits,ms)];
-    if(audio)tracks.push(patchedTrack(x,audio.at,rebuildTable(audio.stsd,ap,false),audio.length,visible,audio.edits,audio.scale));
-    // Drop ancillary capture/timed metadata tracks so nothing outside the trim
-    // enters mdat. Preserve the video sample description, including HEVC,
-    // Dolby Vision and color, plus track matrix and optional HDR udta.
-    const moov=box('moov',join([durationBox(mv,localHeader,visible),...tracks]));
-    const mdat=new Uint8Array(16),d=view(mdat);d.setUint32(0,1);mdat.set([109,100,97,116],4);d.setBigUint64(8,BigInt(mo-brand.length));
+    function makeMoov(mediaOffset,wideOffsets){
+      const tracks=[patchedTrack(x,t,rebuildTable(stsd,vp,true,mediaOffset,wideOffsets),Math.max(vdts,vend),visible,edits,ms)];
+      if(audio)tracks.push(patchedTrack(x,audio.at,rebuildTable(audio.stsd,ap,false,mediaOffset,wideOffsets),audio.length,visible,audio.edits,audio.scale));
+      // Drop ancillary capture/timed metadata tracks; keep the A/V sample
+      // descriptions, track matrix and optional track user metadata intact.
+      return box('moov',join([durationBox(mv,localHeader,visible),...tracks]));
+    }
+    // `out` assumes 16 bytes before the media payload. That is either
+    // wide + a normal mdat header (as on iPhone), or an extended mdat.
+    let wideOffsets=mo>0xffffffff,moovSize=makeMoov(0,wideOffsets).length;
+    if(!wideOffsets&&mo+moovSize>0xffffffff){wideOffsets=true;moovSize=makeMoov(0,true).length;}
+    const moov=makeMoov(moovSize,wideOffsets);
+    if(moov.length!==moovSize)fail('動画の管理情報を先頭に配置できませんでした。');
+    const mdat=new Uint8Array(16),d=view(mdat);
+    if(wideOffsets){
+      d.setUint32(0,1);mdat.set([109,100,97,116],4);d.setBigUint64(8,BigInt(mo-brand.length));
+    }else{
+      d.setUint32(0,8);mdat.set([119,105,100,101],4);
+      d.setUint32(8,mo-brand.length-8);mdat.set([109,100,97,116],12);
+    }
     const total=mo+moov.length;
     let wrote=0; const write=async b=>{done(signal);await writable.write(b);wrote+=b.length;onProgress(wrote/total);};
-    await write(brand);await write(mdat);
+    await write(brand);await write(moov);await write(mdat);
     async function savePackets(packets,source){
       for(let i=0;i<packets.length;){
         const p=packets[i++];if(p.data){await write(p.data);continue;}
@@ -595,7 +612,7 @@ export async function remuxMov(file,keepSeconds,writable,{signal,onProgress=()=>
       }
     }
     await savePackets(vp,file);if(audio)await savePackets(ap,file);
-    await write(moov);await writable.close();
+    await writable.close();
     return {durationSeconds:visible/ms,keepSeconds:ranges,bytes:total,sourceVideoSamples:packetCount,outputVideoSamples:vp.length,prerollSamples,postrollSamples,videoBytes,residual};
   }catch(e){if(writable.abort)try{await writable.abort()}catch{}throw e;}
 }
