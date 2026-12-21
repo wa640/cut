@@ -29,6 +29,46 @@ export function japaneseWhisperPrompt(c){
 }
 
 
+// Token budget follows voiced time, not Whisper's internal padding.
+export const speechTokenLimit=(seconds,safe=true)=>Math.min(safe?76:128,Math.max(12,Math.ceil(seconds*11)+8));
+export function collapseWhisperLoops(text){
+  const chars=Array.from(text),drop=new Uint8Array(chars.length);
+  let loops=0;
+  for(let i=0;i<chars.length;i++){
+    if(!/[\p{L}\p{N}]/u.test(chars[i]))continue;
+    for(let k=1;k<=Math.min(24,Math.floor((chars.length-i)/4));k++){
+      const min=k===1?5:4;
+      let j=i+k;
+      while(j<chars.length&&chars[j]===chars[i+(j-i)%k])j++;
+      const n=Math.floor((j-i)/k);
+      if(n<min)continue;
+      const end=i+n*k;
+      drop.fill(1,i+k,end);i=end-1;loops++;break;
+    }
+  }
+  return {text:chars.filter((_,i)=>!drop[i]).join(''),loops};
+}
+export async function whisperCompression(text){
+  if(typeof CompressionStream!=='function')return null;
+  const raw=new TextEncoder().encode(text);
+  if(!raw.length)return 0;
+  try{
+    const compressed=await new Response(new Blob([raw]).stream().pipeThrough(new CompressionStream('deflate'))).arrayBuffer();
+    return raw.length/compressed.byteLength;
+  }catch{return null;}
+}
+// The pinned runtime does not return output_scores. Measure the selected
+// text token without retaining per-token vocabulary tensors in memory.
+export function selectedLogprob(data,id,temperature=1){
+  const value=data?.[id];if(!Number.isFinite(value))return null;
+  let max=-Infinity;
+  for(const x of data)if(x>max)max=x;
+  let sum=0;
+  for(const x of data)if(Number.isFinite(x))sum+=Math.exp((x-max)*temperature);
+  return sum>0?(value-max)*temperature-Math.log(sum):null;
+}
+
+
 const transcribe = async (data, id) => {
   const {action,options}=data;
   if(action==='init'){
@@ -47,7 +87,7 @@ const transcribe = async (data, id) => {
       if(await cache.match(url)) stored+=meta.size;
       else missing.push([url,meta]);
     }
-    if(missing.length && !allowDownload) throw Object.assign(new Error('モデルがまだiPadにありません。一度だけ「モデルを取得」を押してください。'),{code:'MODEL_NEEDED'});
+    if(missing.length && !allowDownload) throw Object.assign(new Error('モデルがまだiPadにありません。一度だけ「初回：無料モデルを準備する」を押してください。'),{code:'MODEL_NEEDED'});
     if(missing.length && !navigator.onLine) throw new Error('初回のモデル取得にはインターネット接続が必要です。');
     for(const [url,meta] of missing) {
       progress(id,{phase:'download',status:'start',file:meta.file,loaded:stored,total:spec.bytes,ratio:stored/spec.bytes});
@@ -144,47 +184,66 @@ const transcribe = async (data, id) => {
     const mark=performance.now();
     progress(id,{phase:'inference',status:'start',model:active,backend:activeBackend,audioSeconds:secs,pass:options?.pass});
     const japanesePrompt=japaneseWhisperPrompt(recognizer.model.generation_config);
-    const settings={language:'ja',task:'transcribe',decoder_input_ids:japanesePrompt,condition_on_prev_tokens:false,use_cache:true,num_beams:1,num_return_sequences:1,no_repeat_ngram_size:0,do_sample:false,max_new_tokens:options?.memorySafe?Math.min(96,Math.max(32,Math.ceil(secs*12))):Math.min(196,Math.max(18,Math.ceil(secs*15)))};
-    let tokenBudgetReached=false,generatedTokens=0;
-    const run=async timestamps=>{
-      let first=true,last=null;generatedTokens=0;
+    const speechSeconds=Number.isFinite(options?.speechSeconds)?Math.max(.1,Math.min(secs,options.speechSeconds)):secs;
+    const settings={language:'ja',task:'transcribe',decoder_input_ids:japanesePrompt,condition_on_prev_tokens:false,use_cache:true,num_beams:1,num_return_sequences:1,no_repeat_ngram_size:4,repetition_penalty:1.07,max_new_tokens:speechTokenLimit(speechSeconds,options?.memorySafe!==false)};
+    let mode=options?.lightTimings?'segment':'word';
+    const gc=recognizer.model.generation_config;
+    const eos=gc?.eos_token_id??recognizer.model.config.eos_token_id;
+    const stopIDs=Array.isArray(eos)?eos:[eos];
+    const textLimit=stopIDs[0]??50257;
+    const run=async (timestamps,temperature=0)=>{
+      let first=true,last=null,generatedTokens=0,scoreSum=0,scored=0,logits=null;
       const streamer={put(batch){
         if(first){
-        first=false;
-        const prompt=(batch[0]||[]).map(Number);
-        if(prompt.length!==japanesePrompt.length||!japanesePrompt.every((id,i)=>id===prompt[i]))
-          throw Object.assign(new Error('実際の日本語・文字起こし設定が一致しませんでした。'),{code:'ASR_JA_PROMPT'});
-        return;
-      }
+          first=false;
+          const prompt=(batch[0]||[]).map(Number);
+          if(prompt.length!==japanesePrompt.length||!japanesePrompt.every((id,i)=>id===prompt[i]))
+            throw Object.assign(new Error('実際の日本語・文字起こし設定が一致しませんでした。'),{code:'ASR_JA_PROMPT'});
+          return;
+        }
         const tokens=batch[0]||[];generatedTokens+=tokens.length;
         if(tokens.length)last=Number(tokens.at(-1));
+        if(logits&&last!==null&&last<textLimit){
+          const lp=selectedLogprob(logits,last);
+          if(lp!==null){scoreSum+=lp;scored++;}
+        }
+        logits=null;
       },end(){}};
-      const output=await recognizer(pcm,{...settings,streamer,return_timestamps:timestamps});
+      const logits_processor=[(_ids,values)=>{logits=values[0].data;return values;}];
+      const result=await recognizer(pcm,{...settings,streamer,logits_processor,return_timestamps:timestamps,do_sample:temperature>0,temperature:temperature||1,top_k:temperature>0?12:50});
       if(first)throw Object.assign(new Error('実際の文字起こし設定を確認できませんでした。'),{code:'ASR_JA_PROMPT'});
-      const eos=recognizer.model.generation_config?.eos_token_id??recognizer.model.config.eos_token_id;
-      const stopIDs=Array.isArray(eos)?eos:[eos];
-      tokenBudgetReached=generatedTokens>=settings.max_new_tokens&&!stopIDs.includes(last);
-      return output;
+      const text=String(result.text||'');
+      const collapsed=collapseWhisperLoops(text),ratio=await whisperCompression(text);
+      const avgLogprob=scored>=3?scoreSum/scored:null;
+      const tokenBudgetReached=generatedTokens>=settings.max_new_tokens&&!stopIDs.includes(last);
+      const suspect=collapsed.loops>0||ratio>2.4||(avgLogprob!==null&&avgLogprob< -1)||tokenBudgetReached;
+      return {result,text,collapsed,ratio,avgLogprob,tokenBudgetReached,generatedTokens,suspect};
     };
-    let result, mode=options?.lightTimings?'segment':'word';
-    try {result=await run(mode==='segment'?true:'word');}
+    let best;
+    try {best=await run(mode==='segment'?true:'word');}
     catch (error) {
-      // Some exports do not expose attention-based token alignment. Preserve
-      // the text with segment timings, rather than inventing word times.
       if(mode==='segment'||!/attention|alignment|timestamp/i.test(String(error?.message||error))) throw error;
-      result=await run(true);
-      mode='segment';
+      mode='segment';best=await run(true);
     }
-    const text=String(result.text||'');
+    if(best.suspect){
+      progress(id,{phase:'inference',status:'retry',reason:'asr-confidence',model:active,backend:activeBackend,audioSeconds:secs,pass:options?.pass});
+      // One bounded retry; do not allocate another word-alignment trace.
+      const retry=await run(true,.4);
+      const rank=m=>(m.collapsed.loops?8:0)+(m.ratio>2.4?4:0)+(m.tokenBudgetReached?2:0)+(m.avgLogprob!==null&&m.avgLogprob< -1?1:0);
+      if(retry.text.trim()&&(!best.text.trim()||rank(retry)<rank(best))){best=retry;mode='segment';}
+    }
+    const {result,collapsed,tokenBudgetReached,generatedTokens}=best;
+    const text=collapsed.text;
     const words=(result.chunks||[]).map(w=>{
       const [a,z]=w.timestamp||[];
       const s=typeof a==='number'&&Number.isFinite(a)?Math.min(secs,Math.max(0,a)):0;
       const e=typeof z==='number'&&Number.isFinite(z)?Math.min(secs,Math.max(s,z)):null;
       return {text:String(w.text||''),start:start+s,end:e===null?null:start+e,timed:mode==='word'&&e>s,p:0};
     }).filter(x=>x.text);
+    if(collapsed.loops)words.length=0; // Discard bogus per-word timing after trimming.
     if(!words.length&&text) words.push({text,start,end:null,timed:false,p:0});
     progress(id,{phase:'inference',status:'done',model:active,backend:activeBackend,audioSeconds:secs,pass:options?.pass});
-    return {text,words,annotationOnly:isNonSpeechAnnotation(text),language:'ja',task:'transcribe',languagePromptVerified:true,elapsedMs:performance.now()-mark,audioSeconds:secs,timestampMode:mode,tokenBudgetReached,generatedTokens,maxNewTokens:settings.max_new_tokens,model:active,backend:activeBackend};
+    return {text,words,annotationOnly:isNonSpeechAnnotation(text),language:'ja',task:'transcribe',languagePromptVerified:true,elapsedMs:performance.now()-mark,audioSeconds:secs,timestampMode:collapsed.loops?'none':mode,needsReview:best.suspect,hallucinationTrimmed:!!collapsed.loops,compressionRatio:best.ratio,avgLogprob:best.avgLogprob,tokenBudgetReached,generatedTokens,maxNewTokens:settings.max_new_tokens,model:active,backend:activeBackend};
   }
   throw new Error('文字起こし操作を認識できませんでした。');
 };

@@ -6,7 +6,7 @@
 <link rel="stylesheet" href="./app.css"><script type="module" src="./app.mjs"></script>
 <title>動画の間カット｜iPad単体</title></head>
 <body><main>
-<header class="top"><p class="tag">iPad単体・v6 元の音声をそのまま書き出す</p><h1>動画の間カット</h1>
+<header class="top"><p class="tag">iPad単体・v7 文字起こしと書き出しを改善</p><h1>動画の間カット</h1>
 <p>映像・音声・文字は端末内で処理します。Macとの接続は不要です。</p><p id="cap" role="status">Safariの機能を確認中…</p></header>
 <section aria-labelledby="filehead"><h2 id="filehead">1. 動画を選ぶ</h2>
 <label class="pick button">写真またはファイルからMOVを選ぶ<input id="file" type="file" accept="video/*,.mov,.mp4"></label>
@@ -15,6 +15,7 @@
 </section>
 <section aria-labelledby="texthead"><h2 id="texthead">2. 文字起こしと候補</h2>
 <div class="row"><label>文字起こしモデル<select id="modelType"><option value="tiny">Whisper Tiny（最軽量・約99MB）</option><option value="base">Whisper Base（省メモリ・約145MB）</option><option value="small" selected>Whisper Small（約302MB）</option><option value="kotoba">日本語重視（約538MB・対応GPUを確認）</option></select></label><label>処理方法<select id="backend"><option value="webgpu">GPU（WebGPU）</option><option value="wasm">CPU（WASM・速度は遅め）</option></select></label><button id="model">初回：無料モデルを準備する</button><button id="measure" disabled>最初の30秒だけ試す</button><button id="transcribe" disabled>保存した所から文字起こし</button><button id="cancel" disabled>中止</button></div>
+<p id="backendNote" class="warn" role="status" hidden></p>
 <p class="small">モデルとプログラムだけをダウンロードします。Safariを切り替えたり閉じたりすると処理は止まりますが、保存済みの区間から再開できます。</p>
 <div class="row"><button id="audioCheck" disabled>取り出した音声を聞く</button><button id="redo" disabled>文字起こしを最初からやり直す</button></div>
 <audio id="extracted" controls preload="none" hidden></audio><p id="audioStats" role="status" hidden></p>
@@ -30,7 +31,11 @@
 <div id="cuts"></div></section>
 <section aria-labelledby="savehead"><h2 id="savehead">4. 書き出す</h2>
 <p class="warn">映像は再圧縮しません。つなぎの再生に必要な前置きのコマは残ります。カット後のコマまで必要な位置では、自動でずらさず書き出しを止めます。非表示の前置きが残るため、隠したい内容の削除には使わないでください。前置きのある書き出しは、再生ソフトによってつなぎ目で乱れる場合があります。</p>
+<p class="small">「3. 削る範囲を確認」に1つ以上のカットがあると書き出せます。候補を表示しただけでは、カットは追加されません。</p>
 <div class="row"><button id="export" disabled>映像を再圧縮せず書き出す</button><button id="share" disabled>共有シートを開く</button><a id="download" class="button" hidden>「ファイル」に保存</a></div>
+<p id="exportStatus" class="export-status" role="status" aria-live="polite" hidden></p>
+<progress id="exportBar" max="1" aria-label="書き出しの進み具合" hidden></progress>
+<div class="row"><button id="exportRetry" hidden>ずらして書き出す</button><button id="exportCancel" hidden>書き出しを中止</button></div>
 <div class="row"><button id="exportListen" disabled>書き出し結果の音声を聞く（先頭10秒）</button></div>
 <audio id="exportAudio" controls preload="none" hidden aria-label="書き出し結果の音声"></audio><p id="exportAudioInfo" role="status" hidden></p>
 <p class="small">元のAAC音声も再圧縮しません。音のつなぎに必要な端のパケットは残ります。保存前に、この画面で音声を確認できます。</p>

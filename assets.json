@@ -33,5 +33,6 @@
   "./remux.mjs",
   "./diagnostic.mjs",
   "./asr-probe.mjs",
+  "./speech-gate.mjs",
   "./audio-check.mjs"
 ]
