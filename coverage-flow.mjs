@@ -1,3 +1,4 @@
+import {emptyPrimaryHoles} from './primary-transcript.mjs';
 import {createASR,cachedASR} from './asr.mjs';
 import {readMono16} from './audio.mjs';
 import {coverageStats,rescueUnits,eligibleBaseHole,estimateVoice,coverageWindows} from './coverage.mjs';
@@ -98,11 +99,11 @@ export async function fillCoverage({pcm,voice,words,duration,signal,checkpoint={
    close();signal?.removeEventListener('abort',close);
   }
  }
- const first=rescueUnits(initial.holes,duration).sort((a,b)=>b.voiced-a.voiced||a.l-b.l);
+ const first=rescueUnits(emptyPrimaryHoles(initial.holes,words),duration).sort((a,b)=>b.voiced-a.voiced||a.l-b.l);
  if(!skipReazon)await phase('reazon',first,stored,[...words,...flatten(stored).flatMap(q=>q.words)]);
  const tentative=flatten(stored);
  const mid=coverageStats(voice,[...words,...tentative.flatMap(q=>q.words)],duration);
- const second=rescueUnits(mid.holes.filter(eligibleBaseHole),duration).sort((a,b)=>Number(b.short)-Number(a.short)||b.voiced-a.voiced||a.l-b.l);
+ const second=rescueUnits(emptyPrimaryHoles(mid.holes.filter(eligibleBaseHole),words).filter(h=>initial.holes.some(x=>x.start<=h.start+1e-6&&x.end>=h.end-1e-6)),duration).sort((a,b)=>Number(b.short)-Number(a.short)||b.voiced-a.voiced||a.l-b.l);
  if(!skipBase)await phase('basegap',second,storedBase,[...words,...tentative.flatMap(q=>q.words),...flatten(storedBase).flatMap(q=>q.words)]);
  live(signal);
  // Saved entries have sample-bound keys. Ignore any no longer compatible
@@ -118,7 +119,7 @@ export async function fillCoverage({pcm,voice,words,duration,signal,checkpoint={
   catch(e){live(signal);if(e?.code==='RETRY_LIMIT')timedOut=true;else errors.push({model:'dictionary',why:String(e?.message||e)});}
   finally{clearTimeout(timer);readAbort.abort();signal?.removeEventListener('abort',cancel);}
  }else if(staged.length)timedOut=true;
- const recovered=checked.audit.unsafe?[]:checked.accepted;
+ const recovered=checked.audit.unsafe?[]:checked.accepted.filter(w=>emptyPrimaryHoles([{start:w.scope[0],end:w.scope[1]}],words).length);
  const stats=coverageStats(voice,[...words,...recovered],duration);
  const budget={mainMs,budgetMs,actualMs:performance.now()-started,timedOut,attempts,eligibleBase:second.length,baseNeedsDownload};
  return {...stats,initial,recovered,errors,scanMode,budget,audit:checked.audit,baseSkipped:(skipBase||baseNeedsDownload)&&!!second.length};

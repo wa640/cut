@@ -10,18 +10,20 @@ export function migrateLayers(state){
  }
  state.autoRuns={silence:!!state.autoLayers.silence.length,speech:!!state.autoLayers.speech.length};
 }
-export function combineLayers({manual,layers,overrides,duration,grid,isQuiet,decode,encode}){
+export function combineLayers({manual,layers,overrides,voiceHoles=[],duration,grid,isQuiet,decode,encode}){
  const generated=['silence','speech'].flatMap(layer=>(layers[layer]||[]).map(q=>
    encode(...decode(q),q[2],{...q[5],auto:true,layer})));
  const retainedOverrides=mergeKeeps(overrides??[]);
- const active=retainedOverrides.reduce((list,[a,b])=>
-   subtractCuts(list,a,b,decode,(l,r,q)=>encode(l,r,q[2],q[5])),generated);
+ const protect=(list,spans)=>spans.reduce((all,[a,b])=>
+   subtractCuts(all,a,b,decode,(l,r,q)=>encode(l,r,q[2],q[5])),list);
+ const corroborated=generated.filter(q=>q[5]?.repeatedStart);
+ const active=protect([...protect(generated.filter(q=>!q[5]?.repeatedStart),voiceHoles),...corroborated],retainedOverrides);
  const uncovered=invertRanges([...manual,...active].map(decode),duration);
  let repair={keep:uncovered,events:[]};
  let fitted=active;
  const adjusted=[];
  if(grid?.length>1&&active.length&&uncovered.length){
-  repair=repairShortKeeps(uncovered,grid,span=>!retainedOverrides.some(x=>intersects(x,span))&&isQuiet(span));
+  repair=repairShortKeeps(uncovered,grid,span=>!retainedOverrides.some(x=>intersects(x,span))&&!voiceHoles.some(x=>intersects(x,span))&&isQuiet(span));
   if(repair.events.length){
    const targets=invertRanges(repair.keep,duration);
    fitted=[];

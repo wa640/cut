@@ -25,16 +25,16 @@ export function buildAutoCuts({duration,rms=[],peaks=[],words=[],groups=[],candi
  fps=finite(fps)&&fps>0?fps:30;
  const smallest=Math.max(.065,1.15/fps);
  const timed=wordsWithTimes(words,groups,duration),out=[];
- const add=(start,end,label,level='review',reason)=>{
+ const add=(start,end,label,level='review',reason,extra)=>{
   if(!finite(start)||!finite(end))return;
   start=bound(start,0,duration);end=bound(end,start,duration);
-  if(end-start>=smallest-1e-8)out.push({start,end,label,level,reason});
+  if(end-start>=smallest-1e-8)out.push({start,end,label,level,reason,...extra});
  };
  for(const c of candidates||[]){
   if(!c||c.manual||c.state==='keep'||c.type==='無音'||c.type==='手動')continue;
   const a=finite(c.startSeconds)?c.startSeconds:finite(c.start)?c.start:c.a/fps,b=finite(c.endSeconds)?c.endSeconds:finite(c.end)?c.end:c.b/fps;
   const label=c.type==='要確認'?(c.keepText?'言い直し・重複':'フィラー・言い間違いの可能性'):(c.type||'言い直し・重複');
-  add(a,b,label,c.confidence==='high'||c.confidence==='certain'?'certain':'review',c.reason);
+  add(a,b,label,c.confidence==='high'||c.confidence==='certain'?'certain':'review',c.reason,c.repeatedStart?{repeatedStart:true}:undefined);
  }
  const native=out.slice();
  if(includeSilence)out.push(...buildSilenceCuts({duration,rms,peaks,fps,keepGap}));

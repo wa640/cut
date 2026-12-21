@@ -1,4 +1,6 @@
-import {coverageMarkers,boundedSecond,estimateVoice,coverageWindows,duplicateIn,ownWindowWords,spanOverlap} from './coverage.mjs';
+import {insertTranscriptExtras} from './primary-transcript.mjs';
+import {repeatedStarts} from './repeated-start.mjs';
+import {coverageMarkers,boundedSecond,estimateVoice,coverageWindows,ownWindowWords,spanOverlap} from './coverage.mjs';
 import {voiceSweep,fillCoverage} from './coverage-flow.mjs';
 import {independentSecond} from './reazon-time.mjs';
 import {repairShortKeeps,makeQuietCheck,invertRanges,mergeKeeps,isShortKeep,expandKeep,shortKeepSummary} from './short-keeps.mjs';
@@ -295,7 +297,7 @@ remainingOnly.onchange=()=>paintEditor();
 function paintEditor(){
  if(!state){editor.render([]);return;}
  if(baseTokenRows!==state.base||state.base.length!==tokenCache.baseCount){
-  baseTokenRows=state.base;tokenCache=transcriptTokens(state.base,info.durationSeconds);tokenCache.baseCount=state.base.length;
+  baseTokenRows=state.base;tokenCache=transcriptTokens(state.base,info.durationSeconds,{preserveWords:true});tokenCache.baseCount=state.base.length;
  }
  const coverage=state.voiceCoverage;
  const extra=(coverage?.recovered||[]).map((w,i)=>({...w,id:'rescued16-'+i+'-'+w.start.toFixed(3),
@@ -306,7 +308,7 @@ function paintEditor(){
   if(match>=0&&Math.abs(markers[match].start-q.startSeconds)<.15&&Math.abs(markers[match].end-q.endSeconds)<.15)continue;
   markers.push({id:'echo15-'+i,text:'（音が似た言い直し候補）',start:q.startSeconds,end:q.endSeconds,gap:true,reviewHint:true,reason:q.reason});
  }
- currentTokens=markTokens([...tokenCache,...extra,...markers],state.autoMarkers||[],state.cuts,cutSeconds);
+ currentTokens=markTokens(insertTranscriptExtras(tokenCache,[...extra,...markers]),state.autoMarkers||[],state.cuts,cutSeconds,{preserveOrder:true});
  editor.render(currentTokens,{remainingOnly:remainingOnly.checked});
  voiceCoverage.hidden=!coverage;
  if(coverage){
@@ -334,7 +336,7 @@ nodes.cut.onclick=()=>{if(!nodes.from.value||!nodes.to.value){note('開始と終
 nodes.undo.onclick=()=>void fromHistory(undo,redoStack);
 redoEdit.onclick=()=>void fromHistory(redoStack,undo);
 function lineView(){
- const groups=state?.groups?.filter(g=>g.second?.trim()).length?state.groups:state?.base?.filter(x=>x.text?.trim()).map(x=>({start:x.start,end:x.end,second:x.text,second_words:x.words}));
+ const groups=state?.base?.filter(x=>x.words?.length||x.text?.trim());
  return groups||[];
 }
 function paint(){
@@ -377,17 +379,13 @@ function paint(){
  for(const g of gl){
   const hit=cs.some(x=>intersect(x,[frame(g.start),frame(g.end)]));
   const line=element('div');line.className='card';
-  line.append(element('p',g.second||g.text),element('small',fmt(g.start)+(hit?'　カットを含む':'')));
+  line.append(element('p',g.words?.map(w=>w.text).join('')||g.text),element('small',fmt(g.start)+(hit?'　カットを含む':'')));
   const row=element('div');row.className='row';
   row.append(button('聴く',()=>peek(g.start)));
   row.append(button('この行を削る',()=>void addCut(g.start,g.end,'文章')));
   line.append(row);nodes.lines.append(line);
  }
- const remaining=gl.map(g=>{
-  const rows=g.second_words||g.words;
-  if(!rows?.length)return cs.some(p=>p[0]<=frame(g.start)&&p[1]>=frame(g.end))?'':g.second||g.text;
-  return rows.filter(w=>!cs.some(p=>frame((w.start+w.end)*.5)>=p[0]&&frame((w.start+w.end)*.5)<p[1])).map(w=>w.text).join('');
- }).filter(Boolean).join('\n');
+ const remaining=currentTokens.filter(t=>!t.cut&&(!t.gap||t.untranscribed)).map(t=>t.text).join('');
  nodes.fullText.textContent=remaining||'表示できる文章はまだありません。';
 }
 nodes.full.onclick=()=>{nodes.fullText.hidden=!nodes.fullText.hidden;nodes.full.textContent=nodes.fullText.hidden?'削った後の全文を読む':'全文を閉じる';};
@@ -404,7 +402,7 @@ nodes.file.onchange=()=>void task(async signal=>{
  const hasOldOverlappingText=state.voiceWindowMode==='overlap-v15';
  if(hasOldRetries||hasOldOverlappingText||state.voiceFix&&state.voiceFix.schema!==coverageVersion){
   state.voiceFix={schema:coverageVersion};state.voiceCoverage=null;
-  if(state.voiceScan?.version===3)state.voiceScan.version=coverageVersion;
+  if([3,16].includes(state.voiceScan?.version))state.voiceScan.version=coverageVersion;
  }
  if(hasOldRetries||hasOldOverlappingText){
   // Discard v15-generated speech cuts and merged second-pass output. Keep
@@ -416,7 +414,7 @@ nodes.file.onchange=()=>void task(async signal=>{
   state.groups=[];state.suggestions=(state.suggestions||[]).filter(x=>x.done);
   if(hasOldOverlappingText){
    Object.assign(state,{firstAt:0,secondAt:0,base:[],secondary:[],secondaryDisplay:[],plan:null,
-    detectInfo:null,voiceWindowMode:'stable16'});
+    detectInfo:null,voiceWindowMode:null});
   }
   await store();
  }
@@ -442,7 +440,7 @@ nodes.file.onchange=()=>void task(async signal=>{
  releasePreview();clearAudioCheck();nodes.measurement.hidden=true;loadSegments(true);
  clearOutput();
  nodes.current.textContent=file.name+' ／ '+sizeText(file.size)+' ／ '+fmt(info.durationSeconds)+(found?' ／ 続きの作業を復元':'');
- note(hasOldRetries||hasOldOverlappingText?'v15の読み直しと自動の言い直しカットを解除しました。手動カットは残っています。':found?'続きから作業できます。':'元の動画は変更しません。');
+ note(hasOldRetries||hasOldOverlappingText?'旧版の読み直しと自動の言い直しカットを解除しました。手動と無音カットは残っています。「言い直し・フィラーをカット」で最初の文字起こしからやり直せます。':found?'続きから作業できます。':'元の動画は変更しません。');
  paint();
 });
 async function getAsr(model,backend=nodes.backend.value,report){
@@ -474,7 +472,8 @@ prepareVoiceBase.onclick=()=>void task(signal=>logTask(signal,async()=>{
  if(state){if(state.voiceFix)state.voiceFix.skipBase=false;if(state.voiceCoverage?.errors?.length||state.voiceCoverage?.baseSkipped)state.voiceCoverage=null;await store();paint();}
  note('声の再確認用Baseを準備しました。');
 }));
-const coverageVersion=16;
+const coverageVersion=17;
+const PRIMARY_MODE='v14-source-v17';
 function primaryWords(){return state.base.flatMap(g=>g.words||[]);}
 // Read-back insertions are for the transcript and hand editing only. The
 // ANCHOR12 candidate engine must not use them as evidence for an auto cut.
@@ -703,7 +702,7 @@ async function transcribe(signal,measure=false){
   const pcm=await monoOnDisk(end,signal);
   const scan=await scanSpeechCoverage(pcm,end,signal,{ephemeral:measure});
   gate=buildSpeechGate(state.rms,state.peaks,end);
-  if(!gate.length&&scan.voice.length)gate=scan.voice;
+
   if(!gate.length){
    const message='声のある区間を見つけられませんでした。「取り出した音声を聞く」で元の音を確認してください。';
    if(measure){nodes.measurement.hidden=false;nodes.measurement.textContent=message;}
@@ -716,15 +715,15 @@ async function transcribe(signal,measure=false){
    Object.assign(state,{model:null,firstAt:0,secondAt:0,base:[],groups:[],secondary:[],secondaryDisplay:[],suggestions:[],plan:null,detectInfo:null,asrOrigin:null,voiceCoverage:null,voiceFix:null,voiceWindowMode:null});
    await store();paint();
   }
-  loadSegments(!measure);
-  if(!measure&&!state.voiceWindowMode){
-   state.voiceWindowMode='stable16';await store();
+  if(!measure&&state.voiceWindowMode!==PRIMARY_MODE){
+   // Old saved text may have come from v15 overlap or a fallback engine.
+   // On the next transcription, rebuild it with exactly the v14 main path.
+   Object.assign(state,{firstAt:0,secondAt:0,base:[],secondary:[],secondaryDisplay:[],groups:[],
+    voiceCoverage:null,voiceFix:state.voiceFix?.schema===coverageVersion?state.voiceFix:null,asrOrigin:null,plan:null,detectInfo:null,voiceWindowMode:PRIMARY_MODE});
+   await store();
   }
-  // Preserve the stable v14 first pass. v15 widened overlapping speech
-  // around joins, creating new duplicates even before retrying holes.
-  const windows=state.voiceWindowMode==='overlap-v15'&&scan.windows.length?scan.windows:
-    planContextWindows(gate,state.rms,end);
-  let previousTail=primaryWords().slice(-20);
+  loadSegments(!measure);
+  const windows=planContextWindows(gate,state.rms,end);
   if(measure){
    const preview=[];
    for(const [k,w] of windows.entries()){
@@ -738,16 +737,12 @@ async function transcribe(signal,measure=false){
    else if(cpuFallback)explainBackend('GPUからCPUに切り替えて完了しました。');return;
   }
   for(const [k,w] of windows.entries()){
-   safeSignal();if((w.r??w.b)<=state.firstAt+.00001)continue;
+   safeSignal();if(w.b<=state.firstAt+.00001)continue;
    const packet=await contextSegment(pcm,{...w,phase:'1回目の文字起こし',chunk:k+1,totalChunks:windows.length});
-   safeSignal();
-   const owned=ownWindowWords(packet.words,w,previousTail);
-   previousTail=[...previousTail,...owned].slice(-20);
-   const text=Number.isFinite(w.l)?owned.map(x=>x.text).join('').trim():packet.text;
-   state.model=model;state.asrRevision=ASR_REVISION;
-   state.base.push({start:w.l??w.a,end:w.r??w.b,text,words:owned,needsReview:packet.needsReview});
+   safeSignal();state.model=model;state.asrRevision=ASR_REVISION;
+   state.base.push({start:w.a,end:w.b,text:packet.text,words:packet.words,needsReview:packet.needsReview});
    addSegment({label:'1回目',pass:1,start:w.a,end:w.b,text:packet.text,needsReview:packet.needsReview,annotationOnly:packet.annotationOnly});
-   state.firstAt=w.r??w.b;await store();progress(.31+.30*w.b/end);
+   state.firstAt=w.b;await store();progress(.31+.30*w.b/end);
   }
   state.firstAt=end;
   if(!state.plan){
@@ -861,8 +856,9 @@ async function combined(layers,signal,skipRepair=false){
    if(count<2_000_000)layerFrameGrid=Float64Array.from({length:count+1},(_,i)=>Math.min(duration,i/fps));
   }
  }
- const overrides=[...(state.voiceCoverage?.initial?.holes||state.voiceCoverage?.holes||[]).map(q=>[q.start,q.end]),...(state.autoKeep||[]),...(state.suggestions||[]).filter(q=>q.done==='keep').map(q=>[seconds(q.a),seconds(q.b)])];
- const result=combineLayers({manual,layers,overrides,duration,grid:skipRepair?null:layerFrameGrid,
+ const voiceHoles=(state.voiceCoverage?.initial?.holes||state.voiceCoverage?.holes||[]).map(q=>[q.start,q.end]);
+ const overrides=[...(state.autoKeep||[]),...(state.suggestions||[]).filter(q=>q.done==='keep').map(q=>[seconds(q.a),seconds(q.b)])];
+ const result=combineLayers({manual,layers,overrides,voiceHoles,duration,grid:skipRepair?null:layerFrameGrid,
   isQuiet:remainingAudio(),decode:cutSeconds,encode:cutRecord});
  return result;
 }
@@ -873,7 +869,7 @@ function saveLayerResult(result){
 async function applyLayer(layer,auto,signal,gap){
  const duration=info.durationSeconds;
  const entry=auto.filter(q=>Number.isFinite(q.start)&&Number.isFinite(q.end)&&q.start>=0&&q.end<=duration+.00001&&q.end-q.start>=.012)
-  .map(q=>cutRecord(q.start,Math.min(q.end,duration),q.label,{auto:true,layer,level:q.level,reason:q.reason}));
+  .map(q=>cutRecord(q.start,Math.min(q.end,duration),q.label,{auto:true,layer,level:q.level,reason:q.reason,repeatedStart:!!q.repeatedStart}));
  const next={...state.autoLayers,[layer]:entry};
  const result=await combined(next,signal);
  safeSignal();
@@ -909,7 +905,7 @@ async function readyForAuto(signal,model=nodes.modelType.value){
 autoCut.onclick=()=>void task(signal=>logTask(signal,async()=>{
  if(!input||!info)return;
  const model=nodes.modelType.value;
- const done=state.asrRevision===ASR_REVISION&&state.model===model&&state.detectInfo&&state.base?.length&&state.firstAt>=info.durationSeconds-.001&&state.voiceCoverage?.version===coverageVersion;
+ const done=state.voiceWindowMode===PRIMARY_MODE&&state.asrRevision===ASR_REVISION&&state.model===model&&state.detectInfo&&state.base?.length&&state.firstAt>=info.durationSeconds-.001&&state.voiceCoverage?.version===coverageVersion;
  if(!done){
   await readyForAuto(signal);
   if(!await transcribe(signal))return;
@@ -938,11 +934,16 @@ autoCut.onclick=()=>void task(signal=>logTask(signal,async()=>{
  candidates=candidates.filter(q=>!seen.has(q.id)).map(q=>uncertain.some(r=>intersect(r,[q.a,q.b]))?{
    ...q,confidence:'review',reason:[q.reason,'2回目の文字起こしが不安定だった区間です'].filter(Boolean).join('。')
  }:q);
+ const added=repeatCandidates().filter(q=>!seen.has(q.id));
+ candidates.push(...added);
  const auto=buildAutoCuts({duration:info.durationSeconds,rms:state.rms,peaks:state.peaks,words:combinedWords(),
    groups:state.groups,candidates,fps:info.fps||30,includeSilence:false});
  const result=await applyLayer('speech',auto,signal);
  note((limited?'詳しい候補検出を開けなかったため、文字から分かる範囲で処理しました。':'言い直し・フィラーのカットを適用しました。')+'全文で削る・戻すを調整できます。'+result);
 }));
+function repeatCandidates(){
+ return repeatedStarts(primaryWords(),state.groups||[],state.rms,{duration:info.durationSeconds,fps:info.fps||30});
+}
 nodes.find.onclick=()=>void task(async signal=>{
  note('第12版の判定処理を端末内で実行しています…');progress(.25);
  const mod=await import('./detect.mjs');
@@ -958,7 +959,7 @@ nodes.find.onclick=()=>void task(async signal=>{
  safeSignal();
  rememberUndo();
  const decided=new Map(state.suggestions.filter(x=>x.done).map(q=>[q.id,q]));
- state.suggestions=candidates.filter(x=>!unreliable.some(q=>intersect(q,[x.a,x.b]))||decided.has(x.id)).map(x=>decided.get(x.id)||x).filter(x=>!state.cuts.some(q=>intersect(q,[x.a,x.b]))||!!x.done);
+ state.suggestions=[...candidates,...repeatCandidates()].filter(x=>!unreliable.some(q=>intersect(q,[x.a,x.b]))||decided.has(x.id)).map(x=>decided.get(x.id)||x).filter(x=>!state.cuts.some(q=>intersect(q,[x.a,x.b]))||!!x.done);
  await store();note('候補 '+state.suggestions.filter(s=>!s.done).length+'件。聴いてから選んでください。');paint();
 });
 const exportStatus=$('exportStatus'),exportCancel=$('exportCancel'),exportBar=$('exportBar'),shareStatus=$('shareStatus');

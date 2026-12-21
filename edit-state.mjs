@@ -1,3 +1,4 @@
+import {insertTranscriptExtras} from './primary-transcript.mjs';
 const clamp=(x,l,r)=>Math.min(r,Math.max(l,x));
 const intersects=(a,b,l,r)=>Math.min(b,r)-Math.max(a,l);
 const visible=x=>x&&x.trim();
@@ -8,11 +9,11 @@ function pieces(text,approximate){
  if(seg)return Array.from(seg.segment(text),x=>x.segment);
  return Array.from(text);
 }
-export function transcriptTokens(blocks,duration){
+export function transcriptTokens(blocks,duration,{preserveWords=false}={}){
  const out=[];
  for(const [i,b] of blocks.entries()){
   const from=clamp(b.start,0,duration),to=clamp(b.end,from,duration);
-  if(!(to>from))continue;
+  if(!(to>from)&&!preserveWords)continue;
   const words=(b.words?.length?b.words:[{text:b.text,start:from,end:to,timed:false}]).filter(w=>visible(w.text));
   for(let j=0;j<words.length;){
    const w=words[j];
@@ -23,7 +24,7 @@ export function transcriptTokens(blocks,duration){
    while(k<words.length&&(!words[k].timed||!Number.isFinite(words[k].start)||!(words[k].end>words[k].start)))k++;
    const l=clamp(j?words[j-1].end??from:from,from,to);
    const r=clamp(k<words.length?words[k].start:to,l,to);
-   const run=words.slice(j,k).flatMap(x=>pieces(x.text,true)).filter(visible);
+   const run=words.slice(j,k).flatMap(x=>pieces(x.text,!preserveWords)).filter(visible);
    const weights=run.map(x=>Math.max(1,[...x].length)),n=weights.reduce((a,b)=>a+b,0);
    let t=0;
    for(const [m,x] of run.entries()){
@@ -46,7 +47,7 @@ export function subtractCuts(cuts,l,r,decode,encode){
  }
  return out;
 }
-export function markTokens(source,markers,cuts,decode){
+export function markTokens(source,markers,cuts,decode,{preserveOrder=false}={}){
  const tokens=source.slice(), sortedText=source.filter(t=>t.end>t.start).sort((a,b)=>a.start-b.start);
  const firstRelevant=(list,v)=>{let lo=0,hi=list.length;while(lo<hi){const k=(lo+hi)>>1;if(list[k].prefixEnd<=v)lo=k+1;else hi=k;}return lo;};
  const index=list=>{let max=-Infinity;return list.map(q=>({...q,prefixEnd:max=Math.max(max,q.end)}));};
@@ -63,7 +64,8 @@ export function markTokens(source,markers,cuts,decode){
 
  }
  const intervals=index(cuts.map(q=>{const [start,end]=decode(q);return {start,end,level:q[5]?.level,reason:q[5]?.reason};}).sort((a,b)=>a.start-b.start));
- return tokens.sort((a,b)=>a.start-b.start||a.end-b.end).map(t=>{
+ const ordered=preserveOrder?insertTranscriptExtras(source,tokens.slice(source.length)):tokens.sort((a,b)=>a.start-b.start||a.end-b.end);
+ return ordered.map(t=>{
   const mid=(t.start+t.end)/2;let cut=false,level='certain';const reasons=new Set();
   for(let j=firstRelevant(intervals,t.start-.000001);j<intervals.length&&intervals[j].start<=Math.max(mid,t.end);j++){
    const v=intervals[j];

@@ -5,6 +5,8 @@
   "./sw.js",
   "./assets.json",
   "./app.mjs",
+  "./primary-transcript.mjs",
+  "./repeated-start.mjs",
   "./audio.mjs",
   "./mov.mjs",
   "./persistence.mjs",
