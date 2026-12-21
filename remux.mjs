@@ -400,9 +400,14 @@ async function plan(file,keepSeconds,signal){
     residual.push({interval:i,prerollSamples:before,postrollSamples:after,
       prerollSeconds:(p0-beforeMin)/t.mc.scale,postrollSeconds:(afterMax-p1)/t.mc.scale,
       safeEarlierEnd:earlierEnd===null?null:(earlierEnd-t.edits[0].media)/t.mc.scale,
-      safeLaterEnd:laterEnd===null||laterEnd>(segments[i+1]?.p0??Infinity)?null:(laterEnd-t.edits[0].media)/t.mc.scale});
+      safeLaterEnd:laterEnd===null||laterEnd>(segments[i+1]?.p0??Infinity)?null:(laterEnd-t.edits[0].media)/t.mc.scale,
+      safeFollowingEnd:laterEnd===null?null:(laterEnd-t.edits[0].media)/t.mc.scale});
   }
   return {x,t,segments,ranges,packetCount:packets.length,prerollSamples,postrollSamples,videoBytes,residual};
+}
+export async function exportFrameGrid(file,{signal}={}){
+  const x=await inspect(file,signal);
+  return Float64Array.from(x.frames,v=>v/x.movie.scale);
 }
 export async function inspectRemuxPlan(file,keepSeconds,{signal}={}){
   const p=await plan(file,keepSeconds,signal);

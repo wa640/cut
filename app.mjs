@@ -1,3 +1,4 @@
+import {repairShortKeeps,makeQuietCheck,invertRanges,mergeKeeps,isShortKeep,expandKeep,shortKeepSummary} from './short-keeps.mjs';
 import {mountTextEdit} from './text-edit.mjs';
 import {createCutPreview} from './cut-preview.mjs';
 import {buildAutoCuts,quietBoundary} from './auto-plan.mjs';
@@ -598,6 +599,30 @@ nodes.redo.onclick=()=>void task(async signal=>{
  await store();paint();loadSegments(false);
  await logTask(signal,()=>transcribe(signal));
 });
+function remainingAudio(){
+ return makeQuietCheck(state.rms,state.peaks||[],{noAudio:!info.tracks?.some(t=>t.type==='soun')});
+}
+function repairCutList(cuts,kept,duration){
+ const desired=invertRanges(kept,duration),projected=[];
+ for(const q of cuts){
+  const [a,b]=cutSeconds(q);
+  for(const [l,r] of desired){
+   if(l>=b)break;if(r<=a)continue;
+   const x=Math.max(a,l),y=Math.min(b,r);
+   if(y-x>1e-7)projected.push(x===a&&y===b?q:cutRecord(x,y,q[2],q[5]));
+  }
+ }
+ const uncovered=invertRanges(projected.map(cutSeconds),duration);
+ let k=0;
+ for(const [l,r] of desired){
+  while(k<uncovered.length&&uncovered[k][1]<=l)k++;
+  for(let j=k;j<uncovered.length&&uncovered[j][0]<r;j++){
+   const x=Math.max(l,uncovered[j][0]),y=Math.min(r,uncovered[j][1]);
+   if(y-x>1e-7)projected.push(cutRecord(x,y,'短い無音',{auto:true,level:'certain'}));
+  }
+ }
+ return projected.sort((a,b)=>cutSeconds(a)[0]-cutSeconds(b)[0]);
+}
 async function readyForAuto(signal){
  const model=nodes.modelType.value,mod=await import('./asr.mjs');
  if(await mod.cachedASR(model))return;
@@ -646,14 +671,31 @@ autoCut.onclick=()=>void task(signal=>logTask(signal,async()=>{
  const manual=state.cuts.filter(q=>!q[5]?.auto);
  const keepOverrides=ranges([...(state.autoKeep||[]),...[...seen.values()].map(q=>[seconds(q.a),seconds(q.b)])]);
  for(const [l,r] of keepOverrides)generated=subtractCuts(generated,l,r,cutSeconds,(x,y,q)=>cutRecord(x,y,q[2],q[5]));
- const all=[...manual,...generated].sort((a,b)=>cutSeconds(a)[0]-cutSeconds(b)[0]);
+ let all=[...manual,...generated].sort((a,b)=>cutSeconds(a)[0]-cutSeconds(b)[0]);
+ let repair={events:[]};
+ const originalKeep=invertRanges(all.map(cutSeconds),duration);
+ if(originalKeep.length){
+  let grid;
+  try{grid=await (await import('./remux.mjs')).exportFrameGrid(input,{signal});}
+  catch(e){
+   if(signal.aborted||e?.name==='AbortError')throw e;
+   // Preserve the auto workflow for previews with non-exportable media.
+   const fps=info.fps||30,count=Math.ceil(duration*fps);
+   if(count<2_000_000)grid=Float64Array.from({length:count+1},(_,i)=>Math.min(duration,i/fps));
+  }
+  if(grid?.length>1){
+   repair=repairShortKeeps(originalKeep,grid,remainingAudio());
+   if(repair.events.length)all=repairCutList(all,repair.keep,duration);
+  }
+ }
+ safeSignal();
  const removed=ranges(all.map(cutSeconds)).reduce((n,[l,r])=>n+r-l,0);
  if(removed>duration-.05)throw Error('ほぼ全体が削られる結果になったため、自動カットを追加しませんでした。');
  rememberUndo();
  state.cuts=all;state.keepGap=gap;state.autoReady=true;
- state.autoMarkers=generated.map(q=>({start:q[3],end:q[4],label:q[2],level:q[5].level}));
+ state.autoMarkers=all.filter(q=>q[5]?.auto).map(q=>({start:q[3],end:q[4],label:q[2],level:q[5].level}));
  await store();paint();progress(1);
- note((limited?'詳しい候補検出を開けなかったため、音量と文字から分かる範囲で処理しました。':'自動カットを適用しました。')+'全文で削る・戻すを調整できます。');
+ note((limited?'詳しい候補検出を開けなかったため、音量と文字から分かる範囲で処理しました。':'自動カットを適用しました。')+'全文で削る・戻すを調整できます。'+(repair.events.length?' '+shortKeepSummary(repair.events)+'。':''));
 }));
 nodes.find.onclick=()=>void task(async signal=>{
  note('第12版の判定処理を端末内で実行しています…');progress(.25);
@@ -680,24 +722,52 @@ function resetExportStatus(){
 function reportExport(message,kind='working'){
  exportStatus.hidden=false;exportStatus.dataset.kind=kind;exportStatus.textContent=message;
 }
-function proposeAtSafeEnds(plan,keep,cuts,total){
- const affected=plan.residual.filter(r=>r.postrollSamples), shift=[], labels=[];
+function proposeAtSafeEnds(plan,keep,cuts,total,grid,isQuiet,protectedSpans){
+ const affected=plan.residual.filter(r=>r.postrollSamples),shift=[],labels=[],events=[];
  const next=keep.map(v=>v.slice());
  const sameShape=keep.length===plan.keepSeconds.length;
  const f=t=>t.toFixed(3)+'秒';
+ if(!sameShape)return {keep:null,labels:['フレームに合わせた区間が重なったため調整できません。'],maxShift:0,events};
  for(const r of affected){
-  const [from,to]=plan.keepSeconds[r.interval], raw=sameShape?keep[r.interval][1]:to;
-  const matching=cuts.map((c,i)=>({c,i,t:cutSeconds(c)[0]})).filter(q=>Math.abs(q.t-raw)<.00001);
+  const [from,to]=plan.keepSeconds[r.interval],raw=keep[r.interval],labelAt=raw[1];
+  const matching=cuts.map((c,i)=>({c,i,t:cutSeconds(c)[0]})).filter(q=>Math.abs(q.t-labelAt)<.00001);
   const names=matching.map(({c,i})=>'カット '+(i+1)+'「'+String(c[2]||'手動').slice(0,60)+'」');
   const label=names.join('・')||(to>=total-.04?'動画の終わり':'残す区間 '+(r.interval+1)+' の終わり');
   const e=r.safeEarlierEnd;
-  const valid=sameShape&&matching.length>0&&Number.isFinite(e)&&e>=from+.03&&e>keep[r.interval][0]
-   &&e<raw-.00001&&to>e&&Math.max(raw,to)-e<=.5;
-  labels.push(label+'（'+f(to)+'）'+(valid?' → '+f(e):'：安全な調整先なし'));
-  if(valid){next[r.interval][1]=e;shift.push(raw-e);}
+  const earlier=Number.isFinite(e)&&e<labelAt-.00001&&to>e&&Math.max(labelAt,to)-e<=.5;
+  const protectedHere=protectedSpans.filter(([a,b])=>b>raw[0]+.00001&&a<raw[1]-.00001);
+  const losesProtected=earlier&&protectedHere.some(([,b])=>b>e+.00001);
+  const short=earlier&&(e<=raw[0]||isShortKeep([raw[0],e],grid));
+  if(earlier&&!short&&!losesProtected){
+   next[r.interval][1]=e;shift.push(labelAt-e);labels.push(label+'（'+f(to)+'） → '+f(e));continue;
+  }
+  // If the old path cannot run because the remaining interval would vanish,
+  // only merge measured silence. Keep the original sound span otherwise.
+  const couldCollapse=short||losesProtected||protectedHere.length>0||isShortKeep(raw,grid);
+  if(couldCollapse){
+   if(!protectedHere.length&&isQuiet(raw)&&next.filter(Boolean).length>1){
+    next[r.interval]=null;shift.push(0);
+    events.push({mode:'quiet',span:raw});labels.push(label+'：短い無音を結合');continue;
+   }
+   const goal=Math.max(raw[1],...protectedHere.map(q=>q[1]));
+   let later=r.safeFollowingEnd??r.safeLaterEnd;
+   if(!Number.isFinite(later)&&total-goal<=.5)later=total;
+   if(Number.isFinite(later)&&later>goal+.00001&&later-Math.min(to,labelAt)<=.5){
+    // Grow backwards if necessary but keep the independently-decodable end.
+    const grown=expandKeep([raw[0],later],grid);
+    const originalRaw=raw.slice();
+    next[r.interval]=[grown[1]>later+.00001?Math.max(0,Math.min(grown[0],later-.2)):grown[0],later];
+    if(isShortKeep(next[r.interval],grid))next[r.interval]=expandKeep(next[r.interval],grid);
+    shift.push(later-labelAt);
+    protectedSpans.push(originalRaw);
+    events.push({mode:'voice',span:raw,expanded:next[r.interval]});
+    labels.push(label+'（'+f(to)+'） → '+f(later)+'、音を保持');continue;
+   }
+  }
+  labels.push(label+'（'+f(to)+'）：安全な調整先なし');
  }
- const canRetry=affected.length>0&&shift.length===affected.length;
- return {keep:canRetry?next:null,labels,maxShift:canRetry?Math.max(...shift):0};
+ const ok=affected.length>0&&shift.length===affected.length;
+ return {keep:ok?mergeKeeps(next.filter(Boolean)):null,labels,maxShift:ok?Math.max(...shift):0,events};
 }
 function beginExport(){
  if(active||!input||!info||!(state?.cuts?.length||state?.autoReady))return;
@@ -716,21 +786,25 @@ nodes.export.onclick=beginExport;
 exportCancel.onclick=()=>active?.abort();
 async function exportMovie(signal){
  releasePreview();
- const merged=ranges(state.cuts.map(cutSeconds));
- let keep=[],a=0;
- for(const [l,h] of merged){if(l>a+.0001)keep.push([a,Math.min(l,info.durationSeconds)]);a=Math.max(a,h);}
- if(a<info.durationSeconds-.0001)keep.push([a,info.durationSeconds]);
+ let keep=invertRanges(state.cuts.map(cutSeconds),info.durationSeconds);
  if(!keep.length)throw Error('残すところがありません。');
- const {inspectRemuxPlan,remuxMov,inspectExportAudio}=await import('./remux.mjs');
+ const {inspectRemuxPlan,remuxMov,inspectExportAudio,exportFrameGrid}=await import('./remux.mjs');
+ const grid=await exportFrameGrid(input,{signal}),quiet=remainingAudio();
+ const first=repairShortKeeps(keep,grid,quiet);keep=first.keep;
+ const repairs=first.events.slice(),protect=repairs.filter(x=>x.mode==='voice').map(x=>x.span);
  let plan=await inspectRemuxPlan(input,keep,{signal}),adjustment=null;safeSignal();
- if(plan.postrollSamples){
-  const choice=proposeAtSafeEnds(plan,keep,state.cuts,info.durationSeconds);
+ for(let attempt=0;plan.postrollSamples&&attempt<4;attempt++){
+  const aligned=plan.keepSeconds.length===keep.length?keep:plan.keepSeconds;
+  const choice=proposeAtSafeEnds(plan,aligned,state.cuts,info.durationSeconds,grid,quiet,protect);
   if(!choice.keep)throw Error('削るはずの後ろのコマが必要で、0.5秒以内に安全な調整先がありません。\n'+choice.labels.join('\n')+'\n「2. 自動カットして全文で直す」でカット位置を調整してください。');
-  reportExport('書き出し中… カットの開始位置を少し早め、安全に書き出せるか確認しています。');
-  const revised=await inspectRemuxPlan(input,choice.keep,{signal});safeSignal();
-  if(revised.postrollSamples)throw Error('調整した位置にも必要なコマが残るため、書き出しを止めました。\n'+choice.labels.join('\n'));
-  keep=choice.keep;plan=revised;adjustment=choice;
+  reportExport('書き出し中… カット位置と短い区間を調整しています。');
+  const fixed=repairShortKeeps(choice.keep,grid,span=>!protect.some(p=>intersect(p,span))&&quiet(span));
+  repairs.push(...choice.events,...fixed.events);
+  protect.push(...fixed.events.filter(x=>x.mode==='voice').map(x=>x.span));
+  keep=fixed.keep;plan=await inspectRemuxPlan(input,keep,{signal});safeSignal();
+  adjustment={maxShift:Math.max(adjustment?.maxShift??0,choice.maxShift),labels:[...(adjustment?.labels??[]),...choice.labels]};
  }
+ if(plan.postrollSamples)throw Error('書き出しに必要な前後のコマを安全に確保できませんでした。保存済みの編集は変更していません。');
  const estimate=await navigator.storage.estimate?.();
  // Export does not allocate decoded audio or depend on AudioEncoder.
  if(estimate?.quota&&estimate.quota-(estimate.usage||0)<plan.videoBytes+plan.audioBytes+16_000_000)
@@ -757,7 +831,8 @@ async function exportMovie(signal){
  output=new File([written],written.name,{type:'video/quicktime'});
  downloadable=URL.createObjectURL(output);
  nodes.download.href=downloadable;nodes.download.download=name;nodes.download.hidden=false;
- const details=adjustment?'\n書き出しだけカットの開始位置を調整（最大 '+adjustment.maxShift.toFixed(3)+'秒）。保存した編集はそのままです。\n'+adjustment.labels.join('\n'):'';
+ const short=shortKeepSummary(repairs);
+ const details=(short?'\n'+short+'。保存した編集はそのままです。':'')+(adjustment?'\n'+(adjustment.maxShift>0?'書き出し時だけ位置を調整（最大 '+adjustment.maxShift.toFixed(3)+'秒）。保存した編集はそのままです。':'書き出し時の結合：')+'\n'+adjustment.labels.join('\n'):'');
  reportExport('書き出しました。'+(audio.hasAudio?'「書き出し結果の音声を聞く」で確認できます。':'元動画に音声がないため、映像のみです。')+details,'done');
  void shareOutput(true);
 }
