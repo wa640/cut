@@ -23,6 +23,12 @@ const small = {
   label:'Whisper Small（省メモリ版・CPU）',format:'ggml-q5_1',
   files:{'ggml-small-q5_1.bin':190085487},
 };
+const reazon = {
+  id:'reazon-research/reazonspeech-k2-v2',revision:'291488c8151be24d7da4bf7af26e533fad96e407',
+  label:'ReazonSpeech int8（日本語専用・CPU）',format:'sherpa-transducer',
+  files:{'encoder-epoch-99-avg-1.int8.onnx':154670139,'decoder-epoch-99-avg-1.onnx':11767836,
+    'joiner-epoch-99-avg-1.int8.onnx':2696970,'tokens.txt':45754},
+};
 const kotoba = {
   id: 'willopcbeta/kotoba-whisper-v2.2-ONNX',
   revision: '6ef91f73abcb5380e04de3d3a1c8f56d6d75b810',
@@ -34,12 +40,13 @@ const kotoba = {
     'onnx/decoder_model_merged_q4f16.onnx':163693860,
   },
 };
-export const MODELS=Object.freeze(Object.fromEntries(Object.entries({tiny,base,small,kotoba}).map(([key,m])=>[key,
+export const MODELS=Object.freeze(Object.fromEntries(Object.entries({tiny,base,small,kotoba,reazon}).map(([key,m])=>[key,
     Object.freeze({...m,files:Object.freeze(m.files), bytes:Object.values(m.files).reduce((a,b)=>a+b,0)})])));
 export const MODEL_CACHE='silencecut-asr-models-v1';
 export const modelURL=(m,file)=>ROOT+m.id+'/resolve/'+m.revision+'/'+file;
 export const ASR_RUNTIME_ASSETS=[
  './asr.mjs','./asr-models.mjs','./asr-worker.mjs','./asr-two-pass.mjs','./small-cpu.mjs',
  './vendor-small/small-cpu.mjs','./vendor-small/small-cpu.wasm',
+ './reazon-cpu.mjs','./reazon-time.mjs',
  './vendor-asr/transformers.min.mjs','./vendor-asr/ort.bundle.min.mjs','./vendor-asr/ort-wasm-simd-threaded.jsep.mjs','./vendor-asr/ort-wasm-simd-threaded.jsep.wasm',
 ];

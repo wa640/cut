@@ -1,3 +1,4 @@
+import {independentSecond} from './reazon-time.mjs';
 import {repairShortKeeps,makeQuietCheck,invertRanges,mergeKeeps,isShortKeep,expandKeep,shortKeepSummary} from './short-keeps.mjs';
 import {mountTextEdit} from './text-edit.mjs';
 import {createCutPreview} from './cut-preview.mjs';
@@ -81,11 +82,15 @@ const priorJob=journal.interrupted();
 const recovery=$('recovery'),reselect=$('reselect');
 reselect.onclick=()=>nodes.file.click();
 const recoveredGPU=/GPU（WebGPU）/.test(priorJob?.phase??'');
-const recoveredSmall=priorJob?.events?.at(-1)?.detail?.includes('Whisper small');
+const lastAsrEvent=priorJob?.events?.at(-1);
+const recoveryModel=(lastAsrEvent?.model==='reazon'||lastAsrEvent?.detail?.includes('ReazonSpeech'))?'reazon':
+  (lastAsrEvent?.model==='small'||lastAsrEvent?.detail?.includes('Whisper small'))?'small':null;
+const smallOrReazon=m=>m==='small'||m==='reazon';
+const modelName=m=>m==='reazon'?'ReazonSpeech':m==='small'?'Small':'Whisper '+m;
 let resumeShown=false;
 function sameInterruptedFile(file,fingerprintKey,duration){
  const old=priorJob?.video;
- return recoveredSmall&&!resumeShown&&!!old&&(old.fingerprint?old.fingerprint===fingerprintKey:
+ return recoveryModel&&!resumeShown&&!!old&&(old.fingerprint?old.fingerprint===fingerprintKey:
    old.name===file.name&&old.size===file.size&&Math.abs(duration-(old.duration??-1))<.02);
 }
 const backendNote=$('backendNote');
@@ -93,14 +98,14 @@ function explainBackend(text){backendNote.textContent=text;backendNote.hidden=!t
 try{
  const backend=localStorage.getItem(ASR_PREF+'-backend');
  const model=localStorage.getItem(ASR_PREF+'-model');
- if(['tiny','base','small','kotoba'].includes(model))nodes.modelType.value=model;
+ if(['tiny','base','small','kotoba','reazon'].includes(model))nodes.modelType.value=model;
  if(['webgpu','wasm'].includes(backend))nodes.backend.value=backend;
 }catch{}
-if(!navigator.gpu||recoveredGPU||recoveredSmall)nodes.backend.value='wasm';
-if(recoveredSmall){nodes.modelType.value='base';explainBackend('Smallで処理中にページが止まったため、Base＋CPUを選びました。');}
+if(!navigator.gpu||recoveredGPU||recoveryModel)nodes.backend.value='wasm';
+if(recoveryModel){nodes.modelType.value='base';explainBackend(modelName(recoveryModel)+'で処理中にページが止まったため、Base＋CPUを選びました。');}
 else if(recoveredGPU)explainBackend('前回はGPUで処理中にページが止まりました。続きから始めるとCPUで再開します。');
 const backendLabel=b=>b==='wasm'?'CPU（WASM）':'GPU（WebGPU）';
-const modelBytes={tiny:98514970,base:145200000,small:190085487,kotoba:537587006};
+const modelBytes={tiny:98514970,base:145200000,small:190085487,kotoba:537587006,reazon:169180699};
 const sizeText=n=>!Number.isFinite(n)?'不明':n>=1e9?(n/1e9).toFixed(2)+' GB':(n/1e6).toFixed(2)+' MB';
 const videoMeta=()=>({name:input?.name,size:input?.size,duration:info?.durationSeconds,fingerprint:key});
 function memoryText(e,history=[]){
@@ -368,10 +373,10 @@ nodes.file.onchange=()=>void task(async signal=>{
  if(resumeBase){
   resumeShown=true;
   nodes.modelType.value='base';nodes.backend.value='wasm';
-  if(state.asrRevision===ASR_REVISION&&state.model==='small'&&(state.firstAt<next.durationSeconds||!state.groups?.length)){
-   state.model='base';state.asrOrigin='small';await store();
+  if(state.asrRevision===ASR_REVISION&&state.model===recoveryModel&&(state.firstAt<next.durationSeconds||!state.groups?.length)){
+   state.model='base';state.asrOrigin=recoveryModel;await store();
   }
-  explainBackend('Smallでページが止まりました。「言い直し・フィラーをカット」で保存済みの続きからBase＋CPUで処理します。');
+  explainBackend(modelName(recoveryModel)+'でページが止まりました。「言い直し・フィラーをカット」で保存済みの続きからBase＋CPUで処理します。');
  }else if(state.asrRevision===ASR_REVISION&&state.model&&(state.firstAt<info.durationSeconds||!state.groups?.length))nodes.modelType.value=state.model;
  await save('last',key);
  recovery.hidden=true;
@@ -386,7 +391,7 @@ async function getAsr(model,backend=nodes.backend.value,report){
   if(report){report(p);return;}
   if(p?.phase==='prepare'&&(p.status==='runtime'||p.status==='session')){
    const phase=p.status==='runtime'?'文字起こしエンジンを開く '+backendLabel(backend):'モデル読込 '+backendLabel(backend);
-   journal.record(phase,{estimatedBytes:modelBytes[model],detail:'Whisper '+model+'。モデルの保存サイズの目安。'});
+   journal.record(phase,{estimatedBytes:modelBytes[model],model,detail:modelName(model)+'。モデルの保存サイズの目安。'});
    note(phase+'…');
   }
   const x=Number(p?.progress??p?.ratio);
@@ -397,7 +402,7 @@ nodes.model.onclick=()=>void task(async signal=>logTask(signal,async()=>{
  if(!supported())throw Error('端末に保存できません。iPadOS 26以降のSafariで開いてください。');
  note('無料の文字起こしモデルを端末に保存しています…');
  const model=nodes.modelType.value;releasePreview();
- journal.record('モデルの取得と保存',{estimatedBytes:modelBytes[model],detail:'Whisper '+model+'。モデルの保存サイズの目安です。'});
+ journal.record('モデルの取得と保存',{estimatedBytes:modelBytes[model],model,detail:modelName(model)+'。モデルの保存サイズの目安です。'});
  const asr=await getAsr(model);const stop=()=>asr.close();signal.addEventListener('abort',stop,{once:true});
  try{
   try{await navigator.storage.persist?.();}catch{}
@@ -470,14 +475,15 @@ async function transcribe(signal,measure=false){
  if(!input||!info)return;
  releasePreview();nodes.extracted.pause();nodes.measurement.hidden=true;nodes.memory.hidden=true;
  let model=nodes.modelType.value;
- let backend=model==='small'?'wasm':navigator.gpu?nodes.backend.value:'wasm',cpuFallback=false,smallFallback=false;
- if(model==='small'){
+ let backend=smallOrReazon(model)?'wasm':navigator.gpu?nodes.backend.value:'wasm',cpuFallback=false,failedModel=null;
+ const useIsolated=()=>model==='reazon'||state.asrOrigin==='reazon'||failedModel==='reazon';
+ if(smallOrReazon(model)){
   nodes.backend.value='wasm';
-  explainBackend('Small（省メモリ版）はCPUで実行します。止まった区間からBaseに切り替えます。');
+  explainBackend(modelName(model)+'はCPUで実行します。止まった区間からBaseに切り替えます。');
  }
- if(backend==='wasm'&&model==='kotoba')throw Error('CPUでは Whisper Tiny・Base・Small のいずれかを選んでください。');
+ if(backend==='wasm'&&model==='kotoba')throw Error('CPUでは ReazonSpeechまたはWhisper Tiny・Base・Smallを選んでください。');
  const started=performance.now(),end=measure?Math.min(30,info.durationSeconds):info.durationSeconds;
- let asr=null,capped=0,flagged=0,gate=[];
+ let asr=null,capped=0,flagged=0,gate=[],preparedWith=null,doneInWorker=0,asrProgress=null,lastMemory={wasmBytes:null,jsHeapBytes:null};
  const stop=()=>asr?.close();
  signal.addEventListener('abort',stop,{once:true});
  const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
@@ -488,52 +494,61 @@ async function transcribe(signal,measure=false){
    try{await Promise.race([w.dispose(),new Promise(resolve=>{timer=setTimeout(resolve,750);})]);}
    catch{}finally{clearTimeout(timer);}
   }
-  w.close();asr=null;
+  w.close();asr=null;preparedWith=null;doneInWorker=0;lastMemory={wasmBytes:null,jsHeapBytes:null};
   if(!signal.aborted)await delay(160);
  };
  async function one(pcm,{phase,chunk,totalChunks,a,b,voiced=b-a,pad=0,pass=1}){
   safeSignal();
-  let memory={wasmBytes:null,jsHeapBytes:null},stage='モデル読込',lastRecord='';
+  let stage=asr?phase:'モデル読込',lastRecord='';
   const record=()=>{
    const running=stage===phase;
-   const e={chunk,totalChunks,...memory,
+   const e={chunk,totalChunks,model,...lastMemory,
     estimatedBytes:running?Math.round((b-a+pad*2)*16000*4):modelBytes[model],
-    detail:('Whisper '+model+'。')+(running?'音声入力：':'モデルの保存サイズ。対象区間：')+fmt(a)+'〜'+fmt(b)};
+    detail:(modelName(model)+'。')+(running?'音声入力：':'モデルの保存サイズ。対象区間：')+fmt(a)+'〜'+fmt(b)};
    const label=stage+' '+backendLabel(backend);
    const stamp=JSON.stringify([label,e]);if(stamp===lastRecord)return;
    lastRecord=stamp;journal.record(label,e);
    nodes.memory.hidden=false;nodes.memory.textContent=memoryText(e)+' Safari全体・GPUの使用量ではありません。';
   };
   let timer;
-  const withTimeout=work=>backend==='webgpu'||model==='small'
+  const withTimeout=work=>backend==='webgpu'||smallOrReazon(model)
     ?Promise.race([work,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Object.assign(new Error('文字起こし処理の応答がありませんでした。'),
-      {code:backend==='webgpu'?'GPU_TIMEOUT':'ASR_SMALL_TIMEOUT'})),model==='small'?240000:120000);})]).finally(()=>clearTimeout(timer))
+      {code:backend==='webgpu'?'GPU_TIMEOUT':'ASR_LOCAL_TIMEOUT'})),model==='small'?240000:120000);})]).finally(()=>clearTimeout(timer))
     :work;
   try{
-   record();note('保存済みのモデルを開いています。区間 '+chunk+'／'+totalChunks);
-   asr=await getAsr(model,backend,p=>{
-    if(p?.phase==='memory'){
-     memory={wasmBytes:p.wasmBytes??memory.wasmBytes,jsHeapBytes:p.jsHeapBytes??memory.jsHeapBytes};
-     record();
-    }else if(p?.phase==='prepare'&&(p.status==='runtime'||p.status==='session')){
-     stage=p.status==='runtime'?'文字起こしエンジンを開く':'モデル読込';record();
-    }
-   });
-   await withTimeout(asr.init({model,backend,allowDownload:false}));safeSignal();
+   if(!asr||preparedWith!==model){
+    if(asr)await closeAsr();
+    record();note('保存済みのモデルを開いています。区間 '+chunk+'／'+totalChunks);
+    asr=await getAsr(model,backend,p=>asrProgress?.(p));
+    asrProgress=p=>{
+     if(p?.phase==='memory'){
+      lastMemory={wasmBytes:p.wasmBytes??lastMemory.wasmBytes,jsHeapBytes:p.jsHeapBytes??lastMemory.jsHeapBytes};record();
+     }else if(p?.phase==='prepare'&&(p.status==='runtime'||p.status==='session')){
+      stage=p.status==='runtime'?'文字起こしエンジンを開く':'モデル読込';record();
+     }
+    };
+    await withTimeout(asr.init({model,backend,allowDownload:false}));safeSignal();preparedWith=model;
+   }
+   asrProgress=p=>{if(p?.phase==='memory'){
+     lastMemory={wasmBytes:p.wasmBytes??lastMemory.wasmBytes,jsHeapBytes:p.jsHeapBytes??lastMemory.jsHeapBytes};record();
+   }};
    stage=phase;record();
    note(phase+'　区間 '+chunk+'／'+totalChunks+'（'+fmt(a)+'〜'+fmt(b)+'）');
    const audio=await readMono16(pcm,a,b,pad);
    const packet=await withTimeout(asr.infer(audio,{start:a-pad,pass,transfer:true,memorySafe:true,speechSeconds:voiced}));
-   safeSignal();stage='モデルとメモリを解放';record();return packet;
+   safeSignal();doneInWorker++;
+   stage=model==='reazon'?'区間を保存':'モデルとメモリを解放';record();return packet;
   }catch(e){
-   if(!signal.aborted&&model==='small'&&['ASR_SMALL_LIMIT','ASR_SMALL_TIMEOUT','ASR_WORKER','ASR_SESSION'].includes(e.code)){
-    asr?.close();asr=null;await delay(250);safeSignal();
-    model='base';backend='wasm';smallFallback=true;
+   if(!signal.aborted&&smallOrReazon(model)&&['ASR_REAZON','ASR_SMALL_LIMIT','ASR_LOCAL_TIMEOUT','ASR_WORKER','ASR_SESSION'].includes(e.code)){
+    failedModel=model;
+    asr?.close();asr=null;preparedWith=null;doneInWorker=0;lastMemory={wasmBytes:null,jsHeapBytes:null};await delay(250);safeSignal();
+    model='base';backend='wasm';
     nodes.modelType.value='base';nodes.backend.value='wasm';
-    if(!measure&&state.asrRevision===ASR_REVISION&&state.model==='small'){
-     state.model='base';state.asrOrigin='small';await store();
+    if(!measure){
+     if(state.asrRevision===ASR_REVISION&&state.model===failedModel)state.model='base';
+     state.asrOrigin=failedModel;await store();
     }
-    explainBackend('Smallを続けられなかったため、止まった区間からBase＋CPUに切り替えます。');
+    explainBackend(modelName(failedModel)+'を続けられなかったため、止まった区間からBase＋CPUに切り替えます。');
     try{await readyForAuto(signal,'base');}
     catch(err){
      if(signal.aborted)throw err;
@@ -547,15 +562,19 @@ async function transcribe(signal,measure=false){
    backend='wasm';cpuFallback=true;nodes.backend.value='wasm';
    explainBackend('GPUで処理できなかったため、止まった区間からCPUで続けています。');
    return await one(pcm,{phase,chunk,totalChunks,a,b,voiced,pad,pass});
-  }finally{await closeAsr();}
+  }finally{
+   // Sherpa reuses one recognizer across small independent speech blocks.
+   // Bound lifetime on Safari; use a new stream for every ASR call.
+   if(signal.aborted||model!=='reazon'||doneInWorker>=32||(lastMemory.wasmBytes??0)>=910*1048576)await closeAsr();
+  }
  }
  async function contextSegment(pcm,opts){
-  const {a,b}=opts;
+  const {a,b,pad=0,independent=false}=opts;
   const q=await one(pcm,opts);
   if(q.tokenBudgetReached)capped++;
   const review=!!(q.needsReview||q.tokenBudgetReached);
   if(review)flagged++;
-  return {...q,needsReview:review,words:rowsAt(q,a,b).map(w=>review?{...w,needsReview:true,timed:false}:w)};
+  return {...q,needsReview:review,words:rowsAt(q,independent?a-pad:a,independent?b+pad:b).map(w=>review?{...w,needsReview:true,timed:false}:w)};
  }
  try{
   const pcm=await monoOnDisk(end,signal);
@@ -569,7 +588,7 @@ async function transcribe(signal,measure=false){
    throw Error('このモデルはまだ端末にありません。「初回：無料モデルを準備する」を押してください。');
   if(!measure&&state.base?.length&&(state.model!==model||state.asrRevision!==ASR_REVISION)){
    if(!window.confirm('新しい設定で文字起こしをやり直します。保存したカットは残ります。前の文字起こしと未採用の候補は置き換わります。続けますか？'))return false;
-   Object.assign(state,{model:null,firstAt:0,secondAt:0,base:[],groups:[],secondary:[],secondaryDisplay:[],suggestions:[],plan:null,detectInfo:null});
+   Object.assign(state,{model:null,firstAt:0,secondAt:0,base:[],groups:[],secondary:[],secondaryDisplay:[],suggestions:[],plan:null,detectInfo:null,asrOrigin:null});
    await store();paint();
   }
   loadSegments(!measure);
@@ -583,7 +602,7 @@ async function transcribe(signal,measure=false){
    const elapsed=((performance.now()-started)/1000).toFixed(1);
    nodes.measurement.hidden=false;nodes.measurement.textContent='最初の'+fmt(end)+'のテスト結果：'+(preview.join(' ').trim()||'文字は検出されませんでした。');
    note('30秒テスト完了：'+elapsed+'秒。'+backendLabel(backend)+'。音声準備とモデル読込を含みます。'+(capped||flagged?' 不安定な区間は聞き直してください。':''));
-   if(smallFallback)explainBackend('Smallが止まった区間から、Base＋CPUで続けて完了しました。');
+   if(failedModel)explainBackend(modelName(failedModel)+'が止まった区間から、Base＋CPUで続けて完了しました。');
    else if(cpuFallback)explainBackend('GPUからCPUに切り替えて完了しました。');return;
   }
   for(const [k,w] of windows.entries()){
@@ -599,17 +618,21 @@ async function transcribe(signal,measure=false){
    journal.record('声のまとまりを調べる');
    note('声のまとまりを調べています。');
    const det=await import('./detect.mjs');
-   state.plan=await det.planSpeech({analysis:analysis(),originalWords:state.base.flatMap(g=>g.words).filter(w=>!w.needsReview),signal});
+   state.plan={...await det.planSpeech({analysis:analysis(),originalWords:state.base.flatMap(g=>g.words).filter(w=>!w.needsReview),signal}),
+    method:useIsolated()?'blocks-v1':'context-v8'};
    state.secondary=[];state.secondaryDisplay=[];state.secondAt=0;await store();
   }
   const {groups,work,voice,quiet}=state.plan;
-  const second=work.length?planContextWindows(gate,state.rms,end,{target:12}):[];
+  const isolated=state.plan.method==='blocks-v1';
+  const second=isolated?independentSecond(work,end):work.length?planContextWindows(gate,state.rms,end,{target:12}):[];
   for(let k=state.secondAt;k<second.length;k++){
    safeSignal();
    const w=second[k];
-   const packet=await contextSegment(pcm,{...w,phase:'2回目の文字起こし',chunk:k+1,totalChunks:second.length,pad:Math.min(.35,Math.max(0,(25-w.b+w.a)/2)),pass:2});
+   const packet=await contextSegment(pcm,{...w,phase:'2回目の文字起こし',chunk:k+1,totalChunks:second.length,
+    pad:isolated?w.pad:Math.min(.35,Math.max(0,(25-w.b+w.a)/2)),pass:2,independent:isolated});
    safeSignal();
-   state.secondary.push(...collectContextWords(work,packet.words,w.a,w.b,packet.needsReview));
+   if(isolated)state.secondary.push({i:w.i,j:w.j,s:w.s,z:w.z,words:packet.words,text:packet.text,needsReview:packet.needsReview});
+   else state.secondary.push(...collectContextWords(work,packet.words,w.a,w.b,packet.needsReview));
    state.secondaryDisplay.push({s:w.a,z:w.b,text:packet.text,needsReview:packet.needsReview});
    addSegment({label:'2回目',pass:2,start:w.a,end:w.b,text:packet.text,needsReview:packet.needsReview,annotationOnly:packet.annotationOnly});
    state.secondAt=k+1;await store();progress(.61+.39*state.secondAt/Math.max(1,second.length));
@@ -634,7 +657,7 @@ async function transcribe(signal,measure=false){
   state.groups=ready;state.detectInfo={voice,quiet,voiceThreshold:voice,quietThreshold:quiet,offset};
   await store();
   note('文字起こしが終わりました。'+(capped||flagged?'不安定な区間は聞き直してください。':'「言い直し候補を探す」へ進めます。'));
- if(smallFallback)explainBackend('Smallが止まった区間から、Base＋CPUで続けて完了しました。');
+ if(failedModel)explainBackend(modelName(failedModel)+'が止まった区間から、Base＋CPUで続けて完了しました。');
    else if(cpuFallback)explainBackend('GPUからCPUに切り替えて完了しました。');paint();return true;
  }finally{signal.removeEventListener('abort',stop);await closeAsr();}
 }
@@ -657,7 +680,7 @@ nodes.redo.onclick=()=>void task(async signal=>{
  if(!input||!state?.base?.length)return;
  if(!await (await import('./asr.mjs')).cachedASR(nodes.modelType.value))throw Error('先に「初回：無料モデルを準備する」を押してください。');
  if(!window.confirm('この動画の文字起こしと未採用の候補をやり直します。保存したカットは残ります。続けますか？'))return;
- Object.assign(state,{model:null,firstAt:0,secondAt:0,base:[],groups:[],secondary:[],secondaryDisplay:[],suggestions:[],plan:null,detectInfo:null});
+ Object.assign(state,{model:null,firstAt:0,secondAt:0,base:[],groups:[],secondary:[],secondaryDisplay:[],suggestions:[],plan:null,detectInfo:null,asrOrigin:null});
  await store();paint();loadSegments(false);
  await logTask(signal,()=>transcribe(signal));
 });
@@ -735,7 +758,7 @@ async function readyForAuto(signal,model=nodes.modelType.value){
  const mod=await import('./asr.mjs');
  if(await mod.cachedASR(model))return;
  note('初回だけ、無料の文字起こしモデルを端末に保存しています…');
- journal.record('モデルの取得と保存',{estimatedBytes:modelBytes[model],detail:'Whisper '+model+'。'});
+ journal.record('モデルの取得と保存',{estimatedBytes:modelBytes[model],model,detail:modelName(model)+'。'});
  const asr=await getAsr(model),stop=()=>asr.close();
  signal.addEventListener('abort',stop,{once:true});
  try{await asr.init({model,prepareOnly:true,allowDownload:true});safeSignal();}

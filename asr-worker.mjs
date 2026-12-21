@@ -1,6 +1,6 @@
 import {withWasmProbe} from './asr-probe.mjs';
 import { MODELS, MODEL_CACHE, modelURL } from './asr-models.mjs';
-let runtimePromise,runtimeMemoryPages,compact;
+let runtimePromise,runtimeMemoryPages,compact,reazon,activeReazon=false;
 
 let active = null, activeBackend = null, recognizer = null;
 let taskQueue=Promise.resolve();
@@ -77,7 +77,7 @@ const transcribe = async (data, id) => {
     if(!spec || !Object.hasOwn(MODELS,model)) throw new Error('文字起こしモデルの指定が不明です。');
     if(backend!=='webgpu'&&backend!=='wasm') throw new Error('文字起こし方式の指定が不明です。');
     if(!prepareOnly&&backend==='wasm'&&spec.dtype?.endsWith('f16')) throw new Error('このモデルはCPU版では開けません。Whisper BaseかSmallを選んでください。');
-    if(!prepareOnly&&(recognizer||compact)&&active===model&&activeBackend===backend) return {model, bytes:spec.bytes, cached:true};
+    if(!prepareOnly&&(recognizer||compact||reazon)&&active===model&&activeBackend===backend) return {model, bytes:spec.bytes, cached:true};
     if(!globalThis.caches) throw new Error('Safariでモデルを保存できません。プライベートブラウズではない画面で開いてください。');
     const keyset = new Map(Object.entries(spec.files).map(([f,n])=>[modelURL(spec,f),{file:f,size:n}]));
     const cache = await caches.open(MODEL_CACHE);
@@ -120,6 +120,16 @@ const transcribe = async (data, id) => {
     }
     if(prepareOnly) return {model,bytes:spec.bytes,cached:!missing.length,prepareOnly:true};
     if(!globalThis.isSecureContext) throw new Error('文字起こしはHTTPSで開いてください。');
+    if(model==='reazon'){
+      if(recognizer||compact||reazon)throw Error('別のモデルを開く前に処理を終了してください。');
+      activeReazon=true;
+      const opts={spec,response:file=>cache.match(modelURL(spec,file)),progress:(p)=>progress(id,{model,...p})};
+      progress(id,{phase:'prepare',status:'runtime',model,backend:'wasm'});
+      const {openReazon}=await import('./reazon-cpu.mjs');
+      reazon=await openReazon(opts);
+      active=model;activeBackend='wasm';
+      return {model,backend:'wasm',bytes:spec.bytes,cached:!missing.length};
+    }
     if(model==='small'){
       if(recognizer||compact)throw Error('別のモデルを開く前に処理を終了してください。');
       runtimeMemoryPages=15000;
@@ -183,13 +193,14 @@ const transcribe = async (data, id) => {
   }
   if(action==='dispose'){
     const previous=recognizer;
+    await reazon?.dispose();reazon=null;activeReazon=false;
     compact?.dispose();compact=null;
     recognizer=null;active=null;activeBackend=null;
     await previous?.dispose();
     return {disposed:true};
   }
   if(action==='infer') {
-    if(!recognizer&&!compact) throw new Error('先にモデルを準備してください。');
+    if(!recognizer&&!compact&&!reazon) throw new Error('先にモデルを準備してください。');
     const pcm=data.pcm;
     if(!(pcm instanceof Float32Array) || !pcm.length || pcm.length>480000) throw new Error('音声は16 kHz・30秒以下のまとまりで渡してください。');
     const start=Number.isFinite(options?.start)?Number(options.start):0;
@@ -201,6 +212,14 @@ const transcribe = async (data, id) => {
     const mark=performance.now();
     progress(id,{phase:'inference',status:'start',model:active,backend:activeBackend,audioSeconds:secs,pass:options?.pass});
     const speechSeconds=Number.isFinite(options?.speechSeconds)?Math.max(.1,Math.min(secs,options.speechSeconds)):secs;
+    if(reazon){
+      const started=performance.now();
+      const {text,words}=await reazon.infer(pcm,start,p=>progress(id,{model:active,...p}));
+      progress(id,{phase:'inference',status:'done',model:active,backend:activeBackend,audioSeconds:secs,pass:options?.pass});
+      return {text,words,language:'ja',task:'transcribe',timestampMode:words.some(w=>w.timed)?'token':'none',
+        annotationOnly:isNonSpeechAnnotation(text),needsReview:speechSeconds>=.50&&!text.trim(),audioSeconds:secs,
+        elapsedMs:performance.now()-started,model:active,backend:activeBackend};
+    }
     if(compact){
       const tokenLimit=speechTokenLimit(speechSeconds,true);
       const result=compact.infer(pcm,tokenLimit,start);
@@ -287,7 +306,9 @@ self.addEventListener('message',({data})=>{
     try {postMessage({id,value:await withWasmProbe(bytes=>progress(id,{phase:'memory',...bytes}),()=>transcribe(data,id))});}
     catch (e){
       const smallRun=runtimeMemoryPages===15000&&(data.action==='init'||data.action==='infer')&&e?.code!=='ASR_JA_PROMPT';
-      if(smallRun)postMessage({id,error:'Smallで処理を続けられませんでした（WASMの上限：937.5 MiB）。詳細：'+String(e?.message||e).slice(0,500),code:'ASR_SMALL_LIMIT'});
+      if(activeReazon&&(data.action==='init'||data.action==='infer'))postMessage({id,
+        error:'ReazonSpeechで処理を続けられませんでした。詳細：'+String(e?.message||e).slice(0,450),code:'ASR_REAZON'});
+      else if(smallRun)postMessage({id,error:'Smallで処理を続けられませんでした（WASMの上限：937.5 MiB）。詳細：'+String(e?.message||e).slice(0,500),code:'ASR_SMALL_LIMIT'});
       else postMessage({id,error:e?.message||String(e),code:e?.code||''});
     }
   });

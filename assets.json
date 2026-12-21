@@ -46,5 +46,11 @@
   "./auto-layers.mjs",
   "./small-cpu.mjs",
   "./vendor-small/small-cpu.mjs",
-  "./vendor-small/small-cpu.wasm"
+  "./vendor-small/small-cpu.wasm",
+  "./reazon-cpu.mjs",
+  "./reazon-time.mjs",
+  "./reazon-worker.js",
+  "./vendor-reazon/sherpa-onnx-asr.js",
+  "./vendor-reazon/sherpa-onnx-wasm-main-vad-asr.js",
+  "./vendor-reazon/sherpa-onnx-wasm-main-vad-asr.wasm"
 ]

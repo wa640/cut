@@ -143,5 +143,37 @@
         "publishedSha256": "462a65ea8459402cded5e6f22a378ac410ec7e0aad9367ebb08431906c237660"
       }
     ]
+  },
+  "reazon": {
+    "id": "reazon-research/reazonspeech-k2-v2",
+    "revision": "291488c8151be24d7da4bf7af26e533fad96e407",
+    "license": "Apache-2.0",
+    "files": [
+      {
+        "path": "decoder-epoch-99-avg-1.onnx",
+        "bytes": 11767836,
+        "url": "https://huggingface.co/reazon-research/reazonspeech-k2-v2/resolve/291488c8151be24d7da4bf7af26e533fad96e407/decoder-epoch-99-avg-1.onnx",
+        "publishedSha256": "58b18211ae06265466bfa17172dab574df94f76c8bcb61a3640c28ba860e4124"
+      },
+      {
+        "path": "encoder-epoch-99-avg-1.int8.onnx",
+        "bytes": 154670139,
+        "url": "https://huggingface.co/reazon-research/reazonspeech-k2-v2/resolve/291488c8151be24d7da4bf7af26e533fad96e407/encoder-epoch-99-avg-1.int8.onnx",
+        "publishedSha256": "2c7bd08a8a99f9ddd0d9e458456577b1f6279214e51426f114f9eced44c54e1d"
+      },
+      {
+        "path": "joiner-epoch-99-avg-1.int8.onnx",
+        "bytes": 2696970,
+        "url": "https://huggingface.co/reazon-research/reazonspeech-k2-v2/resolve/291488c8151be24d7da4bf7af26e533fad96e407/joiner-epoch-99-avg-1.int8.onnx",
+        "publishedSha256": "49cc7ea1d3d35a40a27442db5e89996da64bf0e683a903dce76e99e57a12e4de"
+      },
+      {
+        "path": "tokens.txt",
+        "bytes": 45754,
+        "url": "https://huggingface.co/reazon-research/reazonspeech-k2-v2/resolve/291488c8151be24d7da4bf7af26e533fad96e407/tokens.txt",
+        "publishedSha256": "2c3ac659818a48a0c04010e0593bbc4d7c8a24a054340b01131499c05fd52def"
+      }
+    ],
+    "totalDownloadBytes": 169180699
   }
 }
